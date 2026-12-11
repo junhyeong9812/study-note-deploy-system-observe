@@ -260,14 +260,17 @@ class ObserveConfiguration {
         }
     }
 
-    /** 알림 서버 `POST /events` — 주소 · 비밀값은 로그에 내지 않는다(주소가 있는지만) */
+    /** 알림 서버 `POST /events` — 주소 · 비밀값은 로그에 내지 않는다(비어 있는 것의 이름만 경고 한 줄로) */
     @Bean
     fun httpAlertSender(
         @Value("\${observe.alert.events-url:}") eventsUrl: String,
         @Value("\${observe.alert.secret:}") secret: String,
         @Value("\${observe.alert.timeout-ms:3000}") timeoutMs: Long,
     ): HttpAlertSender {
-        if (eventsUrl.isBlank()) log.warn("observe:observe:alert events url is not configured — alerts stay undelivered")
+        val missing = listOfNotNull("events url".takeIf { eventsUrl.isBlank() }, "secret".takeIf { secret.isBlank() })
+        if (missing.isNotEmpty()) {
+            log.warn("observe:observe:alert {} {} not configured — alerts stay undelivered", missing.joinToString(" and "), if (missing.size > 1) "are" else "is")
+        }
         return HttpAlertSender(eventsUrl, secret, Duration.ofMillis(timeoutMs))
     }
 

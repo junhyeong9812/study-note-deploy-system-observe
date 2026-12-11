@@ -204,20 +204,20 @@ class UnknownRuleAlertEngineTest {
         var offset = 0L
         for ((rule, count) in counts) repeat(count.toInt()) { insertUnknown("unknown-$rule-$it", rule, at(offset++), targetName = "svc-$it") }
         enqueueKnown(listOf(known("memory-1", "ci-agent-158", at(100)), known("cpu-1", "ci-agent-164", at(110), ResourceRule.CPU)))
-        assertEquals(AlertCounts(9, 0, counts), store.alertCounts(), "못 보낸 수(모르는 줄 포함) · 규칙 글자마다의 모르는 줄 수가 다르다")
+        assertEquals(AlertCounts(9, 0, counts, oldestUndeliveredAt = at(0)), store.alertCounts(), "못 보낸 수(모르는 줄 포함) · 규칙 글자마다의 모르는 줄 수가 다르다")
 
         val outcome = AlertDispatcher(store, RecordingSender()).dispatch(now.plusSeconds(1))
         assertEquals(listOf(true, 2, 0, 0), listOf(outcome.lockAcquired, outcome.delivered, outcome.retrying, outcome.rejected))
-        assertEquals(AlertCounts(7, 0, counts), store.alertCounts())
+        assertEquals(AlertCounts(7, 0, counts, oldestUndeliveredAt = at(0)), store.alertCounts())
         val next = AlertDispatcher(store, RecordingSender()).dispatch(now.plusSeconds(31))
         assertEquals(listOf(true, 0, 0, 0), listOf(next.lockAcquired, next.delivered, next.retrying, next.rejected))
-        assertEquals(AlertCounts(7, 0, counts), store.alertCounts(), "다음 바퀴 뒤에 모르는 줄의 수가 바뀌었다")
+        assertEquals(AlertCounts(7, 0, counts, oldestUndeliveredAt = at(0)), store.alertCounts(), "다음 바퀴 뒤에 모르는 줄의 수가 바뀌었다")
     }
 
     @Test
     fun `모르는 줄이 없으면 보낼 표의 모르는 줄 맵은 비어 있다`() {
         enqueueKnown(knownSet())
-        assertEquals(AlertCounts(4, 0, emptyMap()), store.alertCounts())
+        assertEquals(AlertCounts(4, 0, emptyMap(), oldestUndeliveredAt = at(10)), store.alertCounts())
         val outcome = AlertDispatcher(store, RecordingSender()).dispatch(now.plusSeconds(1))
         assertEquals(listOf(true, 4, 0, 0), listOf(outcome.lockAcquired, outcome.delivered, outcome.retrying, outcome.rejected))
         assertEquals(AlertCounts(0, 0, emptyMap()), store.alertCounts())
@@ -281,7 +281,7 @@ class UnknownRuleAlertEngineTest {
         val outcome = AlertDispatcher(store, sender).dispatch(now.plusSeconds(20))
         assertEquals(knownAlerts.map { it.eventId }, sender.sent, "모르는 줄 뒤에서 아는 줄이 굶었다")
         assertEquals(listOf(true, 12, 0, 0), listOf(outcome.lockAcquired, outcome.delivered, outcome.retrying, outcome.rejected))
-        assertEquals(AlertCounts(3000, 0, mapOf("log_errors" to 3000L)), store.alertCounts())
+        assertEquals(AlertCounts(3000, 0, mapOf("log_errors" to 3000L), oldestUndeliveredAt = at(1)), store.alertCounts())
         assertEquals(3000, unknownRows().size)
     }
 
@@ -321,7 +321,7 @@ class UnknownRuleAlertEngineTest {
         val outcome = AlertDispatcher(store, sender).dispatch(now.plusSeconds(20))
         assertEquals(listOf("disk-warning-1"), sender.sent, "같은 묶음 이름의 모르는 줄 뒤에서 아는 디스크 줄이 굶었다")
         assertEquals(listOf(true, 1, 0, 0), listOf(outcome.lockAcquired, outcome.delivered, outcome.retrying, outcome.rejected))
-        assertEquals(AlertCounts(120, 0, mapOf("disk" to 120L)), store.alertCounts())
+        assertEquals(AlertCounts(120, 0, mapOf("disk" to 120L), oldestUndeliveredAt = at(1)), store.alertCounts())
         assertEquals(120, unknownRows().size)
         assertTrue(unknownRows().all { it["attempts"] == 0 && it["last_attempt_ms"] == null && it["rejected_ms"] == null }, "모르는 줄이 표시됐다")
     }
@@ -465,7 +465,7 @@ class UnknownRuleAlertEngineTest {
             val counting = ThresholdStore(JdbcTemplate(countPool), countTimeout = Duration.ofSeconds(1)).also { it.prepareSchema() }
             val before = statementTimeoutsOfEveryConnection(countPool)
             assertEquals(countPoolSize, before.size)
-            repeat(countPoolSize * 2) { assertEquals(AlertCounts(2, 0, mapOf("log_errors" to 1L)), counting.alertCounts()) }
+            repeat(countPoolSize * 2) { assertEquals(AlertCounts(2, 0, mapOf("log_errors" to 1L), oldestUndeliveredAt = at(0)), counting.alertCounts()) }
             assertEquals(before, statementTimeoutsOfEveryConnection(countPool), "세기의 시간 상한이 풀의 연결에 남았다(같은 풀의 다른 문장도 끊긴다)")
             // 남은 상한이 실제로 다른 문장을 끊지 않는다 — 상한(1초)보다 오래 걸리는 문장이 같은 풀에서 끝난다
             assertDoesNotThrow { JdbcTemplate(countPool).execute("SELECT pg_sleep(1.5)") }

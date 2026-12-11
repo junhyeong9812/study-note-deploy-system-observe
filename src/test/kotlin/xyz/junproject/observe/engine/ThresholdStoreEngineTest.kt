@@ -132,7 +132,7 @@ class ThresholdStoreEngineTest {
         assertEquals(states.toSet(), store.states().toSet())
         assertEquals(alerts, store.pendingAlerts(10).map { it.alert }, "알림이 바뀌었거나 순서(오래된 것부터 — 같은 시각이면 기록 순)가 다르다")
         assertTrue(store.pendingAlerts(10).all { it.attempts == 0 && it.lastFailure == null })
-        assertEquals(AlertCounts(3, 0), store.alertCounts())
+        assertEquals(AlertCounts(3, 0, oldestUndeliveredAt = now), store.alertCounts())
         assertEquals(listOf(
             FiringRule("ci-agent-158", "memory", null, "warning", now, 91.5),
             FiringRule("ci-agent-158", "restarts", "front-app-green", "warning", now, 4.0),
@@ -262,7 +262,7 @@ class ThresholdStoreEngineTest {
         val left = store.pendingAlerts(10)
         assertEquals(listOf("e-2"), left.map { it.alert.eventId })
         assertEquals(1 to "http 503", left.single().let { it.attempts to it.lastFailure })
-        assertEquals(AlertCounts(1, 1), store.alertCounts())
+        assertEquals(AlertCounts(1, 1, oldestUndeliveredAt = now.plusMillis(1)), store.alertCounts())
 
         val second = ScriptedSender(emptyMap())
         assertEquals(DispatchOutcome(true, 1, 0, 0), AlertDispatcher(store, second).dispatch(now.plusSeconds(30)))
@@ -346,7 +346,7 @@ class ThresholdStoreEngineTest {
         }
         val firstRound = round(down)
         assertEquals(DispatchOutcome(true, 0, 1, 0), firstRound.runOnce(now).dispatch)
-        assertEquals(AlertCounts(1, 0), firstRound.alertCounts())
+        assertEquals(AlertCounts(1, 0, oldestUndeliveredAt = now), firstRound.alertCounts())
         val pendingId = store.pendingAlerts(10).single().alert.eventId
 
         val up = ScriptedSender(emptyMap())

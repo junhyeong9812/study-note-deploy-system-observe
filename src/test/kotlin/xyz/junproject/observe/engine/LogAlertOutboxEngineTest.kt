@@ -136,7 +136,7 @@ class LogAlertOutboxEngineTest {
 
         val read = store.pendingByTarget(50).flatMap { queue -> queue.alerts.map { it.alert.rule.wireName } }
         assertEquals(known.sorted(), read.sorted(), "보내기가 읽는 규칙 글자가 이 판이 아는 규칙과 다르다")
-        assertEquals(AlertCounts((known.size + unknown.size).toLong(), 0, unknown.associateWith { 1L }), store.alertCounts(),
+        assertEquals(AlertCounts((known.size + unknown.size).toLong(), 0, unknown.associateWith { 1L }, oldestUndeliveredAt = now), store.alertCounts(),
             "모르는 글자의 줄만 건너뛰고 세지 않았다")
 
         val sender = RecordingSender()

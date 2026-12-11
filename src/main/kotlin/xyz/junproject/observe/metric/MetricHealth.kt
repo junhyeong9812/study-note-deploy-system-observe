@@ -4,6 +4,7 @@ import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
+import xyz.junproject.observe.threshold.AlertCounts
 import xyz.junproject.observe.threshold.ThresholdRound
 import xyz.junproject.observe.collect.HealthReads
 
@@ -41,6 +42,7 @@ class MetricHealth(
     /**
      * 임계값 판정 · 보내기. 있으면 `metrics` 객체에 칸을 더한다: `last_judged_at`(마지막으로 판정한 시각, 없으면 빈 글자) ·
      * `last_judge_failure` · `last_dispatch_failure`(마지막 바퀴의 예외 종류, 없으면 빈 글자) · `undelivered_alerts` · `rejected_alerts` ·
+     * `oldest_undelivered_alert_age_seconds`(`undelivered_alerts` 와 같은 줄들 가운데 가장 오래된 것의 나이(초) — 없으면 0, 세기 전 · 세지 못했으면 -1) ·
      * `skipped_unknown_rule_alerts`(못 보낸 줄 가운데 이 판이 모르는 규칙 글자라 건너뛰는 줄 — 세기 전 · 세지 못했으면 null).
      * 판정 · 보내기의 실패는 `metrics.status` 를 바꾸지 않는다. 없으면 칸도 없다(기존 칸 그대로).
      */
@@ -95,6 +97,7 @@ class MetricHealth(
                 "last_dispatch_failure" to (round.lastDispatchFailure ?: ""),
                 "undelivered_alerts" to (counts?.undelivered ?: -1L),
                 "rejected_alerts" to (counts?.rejected ?: -1L),
+                "oldest_undelivered_alert_age_seconds" to (counts?.let { oldestUndeliveredAgeSeconds(it, now) } ?: -1L),
                 "skipped_unknown_rule_alerts" to counts?.unknownRules?.values?.sum(),
                 "silent_judging" to runCatching { round.silentJudging(now) }.getOrDefault(false),
             )
@@ -143,6 +146,16 @@ class MetricHealth(
             clockBehindSeen = now
         }
         return behind
+    }
+
+    /**
+     * 가장 오래된 미발송의 나이(초, 버림) — 바퀴가 세어 둔 가장 이른 생성 시각부터 [now] 까지. 미발송이 없으면 0,
+     * 미발송이 있는데 그 시각을 모르면 -1(읽지 못함 — 0 으로 보이지 않게). 생성 시각이 [now] 보다 늦으면(다른 자리의 시계가 앞선 경우) 0
+     */
+    private fun oldestUndeliveredAgeSeconds(counts: AlertCounts, now: Instant): Long {
+        if (counts.undelivered <= 0) return 0L
+        val oldest = counts.oldestUndeliveredAt ?: return -1L
+        return Duration.between(oldest, now).seconds.coerceAtLeast(0L)
     }
 
     private fun isTableMissing(error: Throwable) = HealthReads.isTableMissing(error)

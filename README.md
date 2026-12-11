@@ -216,6 +216,7 @@ ci-cd agent(서버마다, 30초) ── XADD metrics ──▶ Redis ──▶ �
 | `last_judged_at` | 이 자리가 마지막으로 판정 잠금을 얻어 판정한 시각(없으면 빈 문자열 — 다른 자리가 판정 중이면 오래돼 보인다) |
 | `last_judge_failure` · `last_dispatch_failure` | 마지막 바퀴의 판정 · 보내기 단계가 실패했으면 그 종류(성공이면 빈 문자열) |
 | `undelivered_alerts` · `rejected_alerts` | 아직 보내지 못한 알림 수 · 알림 서버가 거절해 다시 보내지 않는 알림 수 — 판정 · 보내기 바퀴가 끝날 때 세어 둔 값(아직 못 셌거나 마지막에 읽지 못했으면 -1) |
+| `oldest_undelivered_alert_age_seconds` | `undelivered_alerts` 와 같은 줄 가운데 가장 오래된 것이 쌓인 때부터 지금까지의 초 — 없으면 0, 아직 못 셌거나 읽지 못했으면 -1 |
 | `skipped_unknown_rule_alerts` | 아직 보내지 못한 알림 가운데 이 판이 모르는 규칙 글자 · 등급 글자라 건너뛰는 줄의 수(`undelivered_alerts` 에도 든다) — 같은 때 세어 둔 값(아직 못 셌거나 읽지 못했으면 JSON 의 `null` — 다른 칸의 -1 과 다르다). 아래 "임계값과 알림"의 "모르는 규칙 글자의 줄" |
 
 판정 · 보내기의 실패도 `metrics.status` 와 로그 수집의 `status` 를 바꾸지 않는다 — 위 칸에만 나온다. 헬스는 판정 · 보내기용 연결을 쓰지 않고 표를 만들지도 않는다. 지표 칸의 읽기는 로그 쪽 읽기와 **동시에** 시작한다 — 헬스 전체의 최악 응답 시간은 이번 기능 전과 같다(둘의 합이 아니라 긴 쪽). 지표 칸이 묻는 것(Redis 의 미확인 · 밀린 건수, DB 의 마지막 저장 시각 · 서버별 수신 시각 · 최근 항목)은 한꺼번에 묻고 합쳐 2초까지만 기다린다 — 미확인 건수나 마지막 저장 시각을 그 안에 못 얻으면 `metrics.status` 는 `unreachable`(`failure` 에 `… TimeoutException`), 그 밖의 칸은 "읽지 못함"(-1 · 빈 값)이다. 상태를 정하는 읽기(마지막 저장 시각)와 선택 칸의 읽기는 **연결 풀이 다르고** 둘 다 연결을 얻는 데에도 2초 마감이 있다 — 선택 칸의 표가 막힌 채 헬스가 되풀이돼도 `metrics.status` 는 그대로다. 로그의 `status` 와 HTTP 판정은 그대로다.
@@ -230,8 +231,8 @@ ci-cd agent(서버마다, 30초) ── XADD metrics ──▶ Redis ──▶ �
 | `METRICS_ROLLUP_INTERVAL_MS` | `60000` | 5분 평균 바퀴의 간격(밀리초) |
 | `METRICS_JUDGE_INTERVAL_MS` | `30000` | 임계값 판정 바퀴의 간격(밀리초) |
 | `ALERT_DISPATCH_INTERVAL_MS` | `30000` | 알림 보내기 바퀴의 간격(밀리초) — 판정과 따로 돈다 |
-| `ALERT_EVENTS_URL` | (없음) | 알림 서버의 `/events` 까지 적은 주소(ci-cd 와 같은 이름). 비면 보내지 않고 못 보낸 알림으로 남긴다(`not_configured`) |
-| `ALERT_SECRET` | (없음) | 알림 서버의 `X-Alert-Secret` 값 — 비밀값, 서버 `.env` 에만 |
+| `ALERT_EVENTS_URL` | (없음) | 알림 서버의 `/events` 까지 적은 주소(ci-cd 와 같은 이름). 비면 보내지 않고 못 보낸 알림으로 남긴다(`not_configured`). 비어 있으면 시작할 때 경고를 남긴다(값은 찍지 않는다) |
+| `ALERT_SECRET` | (없음) | 알림 서버의 `X-Alert-Secret` 값 — 비밀값, 서버 `.env` 에만. 비어 있으면 시작할 때 경고를 남긴다(값은 찍지 않는다) |
 | `ALERT_TIMEOUT_MS` | `3000` | 알림 하나를 보내는 기한(연결과 응답 전체) |
 | `METRICS_ALERT_*` | 위 규칙표 | 임계값 — 아래 "임계값과 알림"의 키 |
 
