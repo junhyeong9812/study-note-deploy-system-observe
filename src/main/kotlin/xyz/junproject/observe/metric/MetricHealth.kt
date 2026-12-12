@@ -177,14 +177,18 @@ class MetricHealth(
     }
 
     private companion object {
-        /** 보내는 쪽이 남기는 사유의 꼴 — `http <코드>` · 낱말 하나(`not_configured` · 예외 종류 이름) */
-        val FAILURE_KIND = Regex("http [0-9]{3}|[A-Za-z][A-Za-z0-9_]{0,63}")
+        /**
+         * 보내는 쪽([xyz.junproject.observe.threshold.HttpAlertSender] · [xyz.junproject.observe.threshold.AlertDispatcher])이 남기는 사유의 꼴만 —
+         * `not_configured` · `http <세 자리 코드>` · 예외 종류 이름(대문자로 시작하고 `Exception` 또는 `Error` 로 끝나는 영숫자 낱말, 64자 안).
+         * 낱말 하나라도 이 꼴 밖(호스트 이름 · 비밀값 같은 글)이면 들지 않는다
+         */
+        val FAILURE_KIND = Regex("not_configured|http [0-9]{3}|(?=[A-Z][A-Za-z0-9]{0,63}\\z)[A-Za-z0-9]*(?:Exception|Error)")
         /** 그 꼴이 아닌 사유(다른 판이 쓴 글 등)를 대신하는 낱말 */
         const val OTHER_FAILURE = "other"
 
         /**
          * 헬스(인증 없음)에 싣는 사유 — 보내는 쪽이 남기는 꼴([FAILURE_KIND])이면 그대로, 아니면 [OTHER_FAILURE].
-         * 주소 · 비밀값 · 예외의 문구가 섞인 글은 이 꼴에 들지 않는다(저장된 값은 바꾸지 않는다)
+         * 주소 · 비밀값 · 예외의 문구가 섞인 글과 그 밖의 낱말 하나(호스트 이름 등)는 이 꼴에 들지 않는다(저장된 값은 바꾸지 않는다)
          */
         fun failureKind(stored: String): String = if (FAILURE_KIND.matches(stored)) stored else OTHER_FAILURE
     }
