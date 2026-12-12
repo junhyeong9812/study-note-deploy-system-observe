@@ -165,6 +165,30 @@ class ThresholdHttpEngineTest {
     }
 
     @Test
+    fun `상태 응답의 기존 칸과 상태 코드는 그대로다`() {
+        // 세 시간 전에 쌓여 보내지 못한 줄 — 이 판이 모르는 규칙 글자라 알림 서버 대역이 받아 가지 않고 남는다(undelivered_alerts 에 든다)
+        administration.update(
+            """INSERT INTO $SCHEMA.resource_alert_outbox (event_id, alert_key, kind, severity, title, detail, server, rule, target_name, created_ms)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            "stale-${UUID.randomUUID()}", "log:ci-agent-158:next_version_rule:backend", "next_version_rule", "warning", "제목", "자세히",
+            "ci-agent-158", "next_version_rule", "backend", Instant.now().minus(Duration.ofHours(3)).toEpochMilli(),
+        )
+        val (response, metrics) = eventually("헬스에 세 시간 넘게 쌓인 미발송이 보이기") {
+            val response = call("/health", secret = null)
+            @Suppress("UNCHECKED_CAST")
+            val metrics = body(response)["metrics"] as? Map<String, Any?>
+            val age = (metrics?.get("oldest_undelivered_alert_age_seconds") as? Number)?.toLong()
+            if (metrics != null && age != null && age >= 10_800) response to metrics else null
+        }
+        assertEquals(200, response.statusCode(), "미발송이 쌓인 것이 /health 의 HTTP 상태를 바꿨다: ${response.body()}")
+        assertEquals("ok", body(response)["status"], "미발송이 쌓인 것이 로그 수집의 status 를 바꿨다")
+        assertEquals("ok", metrics["status"], "미발송이 쌓인 것이 metrics.status 를 바꿨다")
+        val missing = BASE_METRIC_FIELDS - metrics.keys
+        assertEquals(emptySet<String>(), missing, "기존 metrics 칸이 빠졌다")
+        assertTrue((metrics["undelivered_alerts"] as Number).toLong() >= 1, "undelivered_alerts 가 쌓인 줄을 세지 않았다")
+    }
+
+    @Test
     fun `알림 서버가 받지 못하는 동안에도 로그는 수집되고 조회된다`() {
         val marker = "threshold-http-${UUID.randomUUID()}"
         redis.opsForStream<String, String>().add(LOG_STREAM, mapOf("level" to "info", "line" to "req-1:backend:$marker"))
@@ -186,6 +210,8 @@ class ThresholdHttpEngineTest {
 
     companion object {
         private const val SCHEMA = "threshold_http"
+        /** 기준 e726243 의 `/health` 의 `metrics` 칸 전부(판정이 붙은 앱) */
+        private val BASE_METRIC_FIELDS = xyz.junproject.observe.threshold.OldestUndeliveredAlertAgeTest.BASE_METRIC_FIELDS
         private const val SECRET = "threshold-secret"
         private val suffix = UUID.randomUUID().toString().take(8)
         private val METRIC_STREAM = "threshold-http-metrics-$suffix"

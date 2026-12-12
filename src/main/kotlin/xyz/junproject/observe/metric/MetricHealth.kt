@@ -4,6 +4,7 @@ import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
+import xyz.junproject.observe.threshold.AlertCounts
 import xyz.junproject.observe.threshold.ThresholdRound
 import xyz.junproject.observe.collect.HealthReads
 
@@ -41,6 +42,8 @@ class MetricHealth(
     /**
      * 임계값 판정 · 보내기. 있으면 `metrics` 객체에 칸을 더한다: `last_judged_at`(마지막으로 판정한 시각, 없으면 빈 글자) ·
      * `last_judge_failure` · `last_dispatch_failure`(마지막 바퀴의 예외 종류, 없으면 빈 글자) · `undelivered_alerts` · `rejected_alerts` ·
+     * `oldest_undelivered_alert_age_seconds`(`undelivered_alerts` 와 같은 줄들 가운데 가장 오래된 것의 나이(초) — 없으면 0, 세기 전 · 세지 못했으면 -1) ·
+     * `oldest_undelivered_alert_last_failure`(그 가장 오래된 줄의 마지막 실패 사유 — 짧은 갈래 이름만([failureKind]). 없음 · 시도 전 · 세기 전 · 세지 못했으면 빈 글자) ·
      * `skipped_unknown_rule_alerts`(못 보낸 줄 가운데 이 판이 모르는 규칙 글자라 건너뛰는 줄 — 세기 전 · 세지 못했으면 null).
      * 판정 · 보내기의 실패는 `metrics.status` 를 바꾸지 않는다. 없으면 칸도 없다(기존 칸 그대로).
      */
@@ -95,6 +98,8 @@ class MetricHealth(
                 "last_dispatch_failure" to (round.lastDispatchFailure ?: ""),
                 "undelivered_alerts" to (counts?.undelivered ?: -1L),
                 "rejected_alerts" to (counts?.rejected ?: -1L),
+                "oldest_undelivered_alert_age_seconds" to (counts?.let { oldestUndeliveredAgeSeconds(it, now) } ?: -1L),
+                "oldest_undelivered_alert_last_failure" to (counts?.let { oldestUndeliveredLastFailure(it) } ?: ""),
                 "skipped_unknown_rule_alerts" to counts?.unknownRules?.values?.sum(),
                 "silent_judging" to runCatching { round.silentJudging(now) }.getOrDefault(false),
             )
@@ -145,6 +150,23 @@ class MetricHealth(
         return behind
     }
 
+    /**
+     * 가장 오래된 미발송의 나이(초, 버림) — 바퀴가 세어 둔 가장 이른 생성 시각부터 [now] 까지. 미발송이 없으면 0,
+     * 미발송이 있는데 그 시각을 모르면 -1(읽지 못함 — 0 으로 보이지 않게). 생성 시각이 [now] 보다 늦으면(다른 자리의 시계가 앞선 경우) 0
+     */
+    private fun oldestUndeliveredAgeSeconds(counts: AlertCounts, now: Instant): Long {
+        if (counts.undelivered <= 0) return 0L
+        val oldest = counts.oldestUndeliveredAt ?: return -1L
+        return Duration.between(oldest, now).seconds.coerceAtLeast(0L)
+    }
+
+    /** 가장 오래된 미발송 줄의 마지막 실패 사유 — 미발송이 없거나 시도 전(null · 빈 글자)이면 빈 글자, 그 밖은 [failureKind] */
+    private fun oldestUndeliveredLastFailure(counts: AlertCounts): String {
+        if (counts.undelivered <= 0) return ""
+        val stored = counts.oldestUndeliveredLastFailure
+        return if (stored.isNullOrEmpty()) "" else failureKind(stored)
+    }
+
     private fun isTableMissing(error: Throwable) = HealthReads.isTableMissing(error)
 
     /** 닿지 못한 이유의 전체 문구는 서버 로그에만 — 같은 이유를 헬스 요청마다 되풀이해 남기지 않는다 */
@@ -154,4 +176,20 @@ class MetricHealth(
         lastLoggedProblem = detail
     }
 
+    private companion object {
+        /**
+         * 보내는 쪽([xyz.junproject.observe.threshold.HttpAlertSender] · [xyz.junproject.observe.threshold.AlertDispatcher])이 남기는 사유의 꼴만 —
+         * `not_configured` · `http <세 자리 코드>` · 예외 종류 이름(대문자로 시작하고 `Exception` 또는 `Error` 로 끝나는 영숫자 낱말, 64자 안).
+         * 낱말 하나라도 이 꼴 밖(호스트 이름 · 비밀값 같은 글)이면 들지 않는다
+         */
+        val FAILURE_KIND = Regex("not_configured|http [0-9]{3}|(?=[A-Z][A-Za-z0-9]{0,63}\\z)[A-Za-z0-9]*(?:Exception|Error)")
+        /** 그 꼴이 아닌 사유(다른 판이 쓴 글 등)를 대신하는 낱말 */
+        const val OTHER_FAILURE = "other"
+
+        /**
+         * 헬스(인증 없음)에 싣는 사유 — 보내는 쪽이 남기는 꼴([FAILURE_KIND])이면 그대로, 아니면 [OTHER_FAILURE].
+         * 주소 · 비밀값 · 예외의 문구가 섞인 글과 그 밖의 낱말 하나(호스트 이름 등)는 이 꼴에 들지 않는다(저장된 값은 바꾸지 않는다)
+         */
+        fun failureKind(stored: String): String = if (FAILURE_KIND.matches(stored)) stored else OTHER_FAILURE
+    }
 }

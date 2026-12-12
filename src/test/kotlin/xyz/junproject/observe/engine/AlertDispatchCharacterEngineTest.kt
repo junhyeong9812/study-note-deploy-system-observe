@@ -160,7 +160,7 @@ class AlertDispatchCharacterEngineTest {
         assertEquals(attemptTimes.last().toEpochMilli(), (row["last_attempt_ms"] as Number).toLong())
         assertNull(row["rejected_ms"])
         assertEquals(3, store.pendingByTarget(50).single().alerts.single().attempts, "다시 시도의 줄이 읽히는 채로 남지 않았다")
-        assertEquals(AlertCounts(1, 0), store.alertCounts())
+        assertEquals(AlertCounts(1, 0, oldestUndeliveredAt = Instant.ofEpochMilli((row["created_ms"] as Number).toLong()), oldestUndeliveredLastFailure = "IllegalStateException"), store.alertCounts())
 
         clock = now.plusSeconds(240)
         assertEquals(DispatchOutcome(true, 1, 0, 0), dispatcher(sender).dispatch(clock))
@@ -194,7 +194,7 @@ class AlertDispatchCharacterEngineTest {
             "보내지 않은 줄(다시 시도 뒤의 같은 대상)에 표시가 남았다")
         assertEquals(listOf(1, "http 422"), rowOf("b-1").let { listOf(it["attempts"], it["last_failure"]) })
         assertNotNull(rowOf("b-1")["rejected_ms"], "거절이 표에 남지 않았다")
-        assertEquals(AlertCounts(2, 1), store.alertCounts())
+        assertEquals(AlertCounts(2, 1, oldestUndeliveredAt = Instant.ofEpochMilli((rowOf("a-1")["created_ms"] as Number).toLong()), oldestUndeliveredLastFailure = "http 503"), store.alertCounts())
         assertEquals(listOf("a-1", "a-2"), store.pendingByTarget(50).flatMap { it.alerts }.map { it.alert.eventId }, "거절된 줄을 다시 읽었다")
     }
 
