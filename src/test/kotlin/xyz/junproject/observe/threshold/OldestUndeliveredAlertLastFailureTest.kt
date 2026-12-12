@@ -77,7 +77,7 @@ class OldestUndeliveredAlertLastFailureTest {
 
     @Test
     fun `알려진 갈래의 까닭은 그대로 낸다`() {
-        for (reason in listOf("not_configured", "http 503", "http 401", "ConnectException", "HttpTimeoutException")) {
+        for (reason in listOf("not_configured", "http 503", "http 401", "ConnectException", "HttpTimeoutException", "OutOfMemoryError")) {
             assertEquals(reason, lastFailureAfterRound(backlogWith(reason)), "보내는 쪽이 남기는 꼴의 까닭($reason)이 바뀌어 나왔다")
         }
     }
@@ -113,6 +113,12 @@ class OldestUndeliveredAlertLastFailureTest {
             "IOException: token=placeholder-secret-value" to listOf("IOException", "token", "placeholder-secret-value"),
             "alert-host:8443" to listOf("alert-host", "8443"),
             "http 503 Service Unavailable" to listOf("Service Unavailable"),
+            // 낱말 하나 꼴 — 보내는 쪽이 쓰는 꼴(not_configured · http 코드 · Exception/Error 로 끝나는 예외 이름)이 아니면 원문을 싣지 않는다
+            "localhost" to listOf("localhost"),
+            "abc_def123" to listOf("abc_def123"),
+            "secretValue123" to listOf("secretValue123"),
+            "exception" to listOf("exception"),
+            "Connect_Exception" to listOf("Connect_Exception"),
         )
         for ((stored, fragments) in leaking) {
             val metrics = metricsAfterRound(backlogWith(stored))

@@ -142,6 +142,12 @@ class OldestUndeliveredAlertLastFailureEngineTest {
         )
         assertEquals(listOf("second", "first"), jdbc.queryForList("SELECT event_id FROM resource_alert_outbox ORDER BY ctid", String::class.java),
             "준비: id 가 큰 줄이 표에서 먼저 읽혀야 한다")
+        // (created_ms, id) 부분 인덱스는 id 순으로 내주므로 정렬에 id 가 빠져도 맞게 보인다 — 이 테스트의 스키마에서만 지워 표를 차례대로 읽게 한다
+        // (스키마는 테스트마다 새로 만든다. 저장소는 이미 표를 만든 뒤라 다시 만들지 않는다)
+        jdbc.execute("DROP INDEX resource_alert_outbox_pending")
+        assertEquals(0, jdbc.queryForObject(
+            "SELECT count(*) FROM pg_indexes WHERE schemaname = ? AND tablename = 'resource_alert_outbox' AND indexdef LIKE '%created_ms%'",
+            Int::class.java, schema), "준비: 생성 시각으로 줄을 내주는 인덱스가 남아 있다")
         repeat(3) {
             assertEquals("http 503", store.alertCounts().oldestUndeliveredLastFailure, "같은 시각의 두 줄 가운데 id 가 작은 줄의 까닭이 아니다")
         }
