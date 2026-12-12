@@ -21,9 +21,16 @@ data class QueuedAlert(val id: Long, val alert: ResourceAlert, val attempts: Int
 /**
  * 보낼 표의 건수 — [undelivered] 는 아직 보내지 못한 것(다시 보낼 것), [rejected] 는 알림 서버가 거절해 다시 보내지 않는 것.
  * [unknownRules] 는 [undelivered] 가운데 이 판이 모르는 규칙 글자의 줄(보내지 않고 건너뛰며 지우지 않는다 — 그 규칙을 아는 판이 보낸다) — 규칙 글자 → 건수(없으면 빈 맵), 합은 이 맵에서.
- * [oldestUndeliveredAt] 은 [undelivered] 와 같은 줄들(모르는 규칙의 줄 포함 · 거절된 줄 제외) 가운데 가장 이른 생성 시각(`created_ms`) — [undelivered] 가 0 이면 null
+ * [oldestUndeliveredAt] 은 [undelivered] 와 같은 줄들(모르는 규칙의 줄 포함 · 거절된 줄 제외) 가운데 가장 이른 생성 시각(`created_ms`) — [undelivered] 가 0 이면 null.
+ * [oldestUndeliveredLastFailure] 는 그 가장 오래된 줄(같은 시각이면 `id` 가 가장 작은 줄)에 적힌 마지막 실패 사유(`last_failure` 그대로) — 없거나 시도 전이면 null
  */
-data class AlertCounts(val undelivered: Long, val rejected: Long, val unknownRules: Map<String, Long> = emptyMap(), val oldestUndeliveredAt: Instant? = null)
+data class AlertCounts(
+    val undelivered: Long,
+    val rejected: Long,
+    val unknownRules: Map<String, Long> = emptyMap(),
+    val oldestUndeliveredAt: Instant? = null,
+    val oldestUndeliveredLastFailure: String? = null,
+)
 
 /** `GET /metrics/latest` 의 `firing[]` 한 줄 — `{server, rule, target, severity, since, last_value}` (target 은 재시작 규칙의 컨테이너 이름, 그 밖은 null) */
 data class FiringRule(val server: String, val rule: String, val target: String?, val severity: String, val since: Instant, val lastValue: Double?)
@@ -303,7 +310,7 @@ class ThresholdStore(
     }
 
     /**
-     * 건수를 한 문장으로 센다(못 보낸 · 거절된 수와 모르는 규칙의 줄 · 못 보낸 줄의 가장 이른 생성 시각이 같은 때의 값). 아는 줄은 SQL 에서 가른다([KNOWN_LINE]) — 모르는 줄은 규칙 글자별로 센다.
+     * 건수를 한 문장으로 센다(못 보낸 · 거절된 수와 모르는 규칙의 줄 · 못 보낸 줄의 가장 이른 생성 시각 · 그 줄의 마지막 실패 사유가 같은 때의 값). 아는 줄은 SQL 에서 가른다([KNOWN_LINE]) — 모르는 줄은 규칙 글자별로 센다.
      * 조회는 [countTimeout] 에서 끊긴다 — 그 상한은 이 트랜잭션에만 걸려(`set_config(…, true)` = `SET LOCAL`) 커밋 · 되돌림과 함께 사라진다
      */
     override fun alertCounts(): AlertCounts {
@@ -313,13 +320,19 @@ class ThresholdStore(
             val groups = jdbc.query(
                 """SELECT CASE WHEN $KNOWN_LINE THEN NULL ELSE rule END AS unknown_rule,
                           count(*) FILTER (WHERE rejected_ms IS NULL) AS undelivered, count(*) FILTER (WHERE rejected_ms IS NOT NULL) AS rejected,
-                          min(created_ms) FILTER (WHERE rejected_ms IS NULL) AS oldest_undelivered_ms
+                          min(created_ms) FILTER (WHERE rejected_ms IS NULL) AS oldest_undelivered_ms,
+                          (SELECT last_failure FROM resource_alert_outbox WHERE rejected_ms IS NULL ORDER BY created_ms, id LIMIT 1) AS oldest_undelivered_last_failure
                    FROM resource_alert_outbox GROUP BY 1""",
-                { row, _ -> CountGroup(row.getString("unknown_rule"), row.getLong("undelivered"), row.getLong("rejected"), row.nullableInstant("oldest_undelivered_ms")) },
+                { row, _ ->
+                    CountGroup(row.getString("unknown_rule"), row.getLong("undelivered"), row.getLong("rejected"), row.nullableInstant("oldest_undelivered_ms"),
+                        row.getString("oldest_undelivered_last_failure"))
+                },
             )
+            // 가장 오래된 줄의 사유는 묶음과 상관없는 한 값이다(같은 문장 안의 부분 조회 — 묶음마다 같은 값이 실린다)
             AlertCounts(groups.sumOf { it.undelivered }, groups.sumOf { it.rejected },
                 groups.filter { it.unknownRule != null && it.undelivered > 0 }.associate { it.unknownRule!! to it.undelivered },
-                groups.mapNotNull { it.oldestUndeliveredAt }.minOrNull())
+                groups.mapNotNull { it.oldestUndeliveredAt }.minOrNull(),
+                groups.firstOrNull()?.oldestUndeliveredLastFailure)
         }!!
     }
 
@@ -349,7 +362,7 @@ class ThresholdStore(
         const val UNDEFINED_TABLE = "42P01"   // PostgreSQL: relation does not exist
 
         /** [alertCounts] 의 한 묶음(아는 줄 전부 한 묶음 · 모르는 규칙 글자마다 한 묶음) */
-        data class CountGroup(val unknownRule: String?, val undelivered: Long, val rejected: Long, val oldestUndeliveredAt: Instant?)
+        data class CountGroup(val unknownRule: String?, val undelivered: Long, val rejected: Long, val oldestUndeliveredAt: Instant?, val oldestUndeliveredLastFailure: String?)
         /**
          * 이 판이 아는 줄(SQL 의 조건) — 규칙 글자가 [AlertRule.entries] 에 들고 등급 글자가 [AlertSeverity] 셋 가운데 하나(글자가 정확히 같아야 한다).
          * 규칙이 늘면 따라온다. 이 조건에 들지 않는 줄(섞인 판에서 새 판이 쓴 줄 · 등급 글자를 모르는 줄)은 보내기가 읽지도 표시하지도 지우지도 않고
