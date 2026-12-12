@@ -127,7 +127,7 @@ class OldestUndeliveredAlertAgeTest {
 
         @Suppress("UNCHECKED_CAST")
         val metrics = backlog.body["metrics"] as Map<String, Any?>
-        assertEquals(BASE_METRIC_FIELDS + field, metrics.keys, "기존 칸이 빠졌거나 이름이 바뀌었거나 새 칸 말고 다른 칸이 생겼다")
+        assertEquals(BASE_METRIC_FIELDS + field + "oldest_undelivered_alert_last_failure", metrics.keys, "기존 칸이 빠졌거나 이름이 바뀌었거나 새 칸 말고 다른 칸이 생겼다")
         assertEquals(10_800L, age(metrics), "준비: 오래 쌓인 미발송이 보여야 한다")
         assertEquals(32L, (metrics["undelivered_alerts"] as Number).toLong(), "undelivered_alerts 의 뜻이 바뀌었다")
         assertEquals(1L, (metrics["rejected_alerts"] as Number).toLong(), "rejected_alerts 의 뜻이 바뀌었다")

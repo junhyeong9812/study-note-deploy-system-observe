@@ -262,7 +262,7 @@ class ThresholdStoreEngineTest {
         val left = store.pendingAlerts(10)
         assertEquals(listOf("e-2"), left.map { it.alert.eventId })
         assertEquals(1 to "http 503", left.single().let { it.attempts to it.lastFailure })
-        assertEquals(AlertCounts(1, 1, oldestUndeliveredAt = now.plusMillis(1)), store.alertCounts())
+        assertEquals(AlertCounts(1, 1, oldestUndeliveredAt = now.plusMillis(1), oldestUndeliveredLastFailure = "http 503"), store.alertCounts())
 
         val second = ScriptedSender(emptyMap())
         assertEquals(DispatchOutcome(true, 1, 0, 0), AlertDispatcher(store, second).dispatch(now.plusSeconds(30)))
@@ -346,7 +346,7 @@ class ThresholdStoreEngineTest {
         }
         val firstRound = round(down)
         assertEquals(DispatchOutcome(true, 0, 1, 0), firstRound.runOnce(now).dispatch)
-        assertEquals(AlertCounts(1, 0, oldestUndeliveredAt = now), firstRound.alertCounts())
+        assertEquals(AlertCounts(1, 0, oldestUndeliveredAt = now, oldestUndeliveredLastFailure = "ConnectException"), firstRound.alertCounts())
         val pendingId = store.pendingAlerts(10).single().alert.eventId
 
         val up = ScriptedSender(emptyMap())
