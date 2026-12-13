@@ -499,7 +499,7 @@ ci-cd agent(서버마다, 30초쯤) ── XADD traffic ──▶ Redis ──�
 
 | 경로 | 설명 |
 |---|---|
-| `GET /traffic/map?from=&to=` | `{from, to, servers, edges}` — 기간은 둘 다 없으면 최근 5분, 최대 24시간. 원본 칸만 읽는다. `edges[]`: `(service, caller, class)` 마다 `{service, caller, class, <수치>, filling_count}` — 수치는 **채워진 칸만**, 채우는 중인 칸의 **요청 수**는 `filling_count` 에만(`count + filling_count` = 전체). 합은 DB 에서 (서버 · 선 · 채우는 중)으로 묶어 낸다 — 채우는 중의 경계는 칸마다 그 칸의 서버의 읽기 진도 − 30초, 돌아오는 행은 칸이 아니라 선 × 서버 × 2 이하 |
+| `GET /traffic/map?from=&to=` | `{from, to, servers, edges}` — 기간은 둘 다 없으면 최근 5분, 최대 24시간. 원본 칸만 읽는다. `edges[]`: `(service, caller, class)` 마다 `{service, caller, class, <수치>, filling_count, by_server}` — 수치는 **채워진 칸만**, 채우는 중인 칸의 **요청 수**는 `filling_count` 에만(`count + filling_count` = 전체). `by_server[]` 는 그 선을 받은 서버(접속 기록을 읽은 에이전트의 서버 = 받는 쪽 서비스가 있는 서버)마다 `{server, <수치>, filling_count}` — 선과 같은 계산을 그 서버의 칸에만 한 것, 서버 이름순(서버마다의 `count` · `filling_count` · `status` 의 합 = 선의 값). 합은 DB 에서 (서버 · 선 · 채우는 중)으로 묶어 낸다 — 채우는 중의 경계는 칸마다 그 칸의 서버의 읽기 진도 − 30초, 돌아오는 행은 칸이 아니라 선 × 서버 × 2 이하 |
 | `GET /traffic/series?service=&caller=&class=&from=&to=` | `{service, caller, class, from, to, step_ms, source, servers, points}` — `service` 필수, `caller` 없으면 모든 호출자의 합(`caller` null), `class` 기본 `request`. 기간은 기본 1시간 · 최대 31일. 간격 · 읽는 곳(원본 / 5분 묶음)은 `GET /metrics/series` 와 같다. `points[]`: 칸이 있는 간격마다 `{at, <수치>, filling}` — `filling` 은 그 간격에 채우는 중인 칸이 있으면 참(수치에는 모든 칸이 든다) |
 | `GET /traffic/requests?request_id=` | `{request_id, spans, truncated}` — 요청 ID(`/logs` 와 같은 꼴) 하나의 구간 `{server, service, caller, method, path, path_truncated, status, end_at, duration_ms, upstream_ms, upstream_status, slot, bytes_sent}`, `end_at` · 서비스순, 500 개까지(넘치면 `truncated` 참) |
 

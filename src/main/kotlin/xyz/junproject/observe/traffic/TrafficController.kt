@@ -27,9 +27,11 @@ import java.time.format.DateTimeParseException
  * [TrafficReader.serverProgress] 의 서버와 기간 안에 받은 항목의 서버. 서버 이름순. `missing` · `requests_dropped` · `requests_rejected` 는 기간 안에 받은 항목의 요약.
  *
  * - `GET /traffic/map?from=&to=` → `{from, to, servers, edges}`. 기간: 둘 다 없으면 최근 5분, 최대 24시간(정확히 24시간은 받는다). 원본 칸만 읽는다
- *   (`rawSince = from`). `edges[]`: `(service, caller, class)` 마다 `{service, caller, class, <statistics>, filling_count}` — 수치는 **채워진 칸만**,
+ *   (`rawSince = from`). `edges[]`: `(service, caller, class)` 마다 `{service, caller, class, <statistics>, filling_count, by_server}` — 수치는 **채워진 칸만**,
  *   "채우는 중"인 칸([TrafficReadProgress.isFilling] — 그 칸의 서버의 읽기 진도로)의 **요청 수**는 `filling_count` 에만(`count + filling_count` = 전체).
  *   합은 [TrafficReader.edgeTotals] 가 낸다. 서비스 · 호출자 · 갈래순.
+ *   `by_server[]`: 그 선을 받은 서버(그 접속 기록을 읽은 에이전트의 서버 = 받는 쪽 서비스가 있는 서버)마다 `{server, <statistics>, filling_count}` —
+ *   선의 수치와 같은 계산을 그 서버의 칸에만 한 것이다. 서버 이름순. 서버마다의 `count` · `filling_count` · `status` 를 더하면 선의 값과 같다.
  * - `GET /traffic/series?service=&caller=&class=&from=&to=` → `{service, caller, class, from, to, step_ms, source, servers, points}`.
  *   `service` 필수, `caller` 선택(없으면 모든 호출자의 합 — 답의 `caller` 는 null), `class` 기본 `request`. 기간: 둘 다 없으면 최근 1시간, 최대 31일.
  *   간격 · 읽는 곳은 [xyz.junproject.observe.metric.SeriesPlan] 과 같다. `points[]`: 칸이 있는 간격마다 `{at, <statistics>, filling}` — `filling` 은 그 간격에
@@ -99,14 +101,12 @@ class TrafficController(
         val (start, end) = try { range(from, to, now, MAP_DEFAULT_RANGE, MAP_MAX_RANGE) } catch (error: Invalid) { return invalid(error.detail) }
         return answering("map") {
             val progress = reader.serverProgress()
-            // 저장소가 (서버 · 선 · 채우는 중)마다 합쳐 준다 — 여기서는 서버들을 선마다 더하기만
+            // 저장소가 (서버 · 선 · 채우는 중)마다 합쳐 준다 — 여기서는 서버들을 선마다 더하고, 서버마다의 몫은 같은 계산으로 따로 싣는다
             val edges = reader.edgeTotals(start, end).groupBy { Triple(it.service, it.caller, it.trafficClass) }
                 .toSortedMap(compareBy({ it.first }, { it.second }, { it.third.wireName }))
                 .map { (key, rows) ->
-                    val (filling, settled) = rows.partition { it.filling }
-                    mapOf("service" to key.first, "caller" to key.second, "class" to key.third.wireName) +
-                        statistics(settled.fold(TrafficTotals.EMPTY) { sum, row -> sum + row.totals }) +
-                        ("filling_count" to filling.sumOf { it.totals.count })
+                    val byServer = rows.groupBy { it.server }.toSortedMap().map { (server, serverRows) -> mapOf("server" to server) + edgeStatistics(serverRows) }
+                    mapOf("service" to key.first, "caller" to key.second, "class" to key.third.wireName) + edgeStatistics(rows) + ("by_server" to byServer)
                 }
             ok(mapOf("from" to start.toString(), "to" to end.toString(), "servers" to servers(progress, start, end, now), "edges" to edges))
         }
@@ -191,6 +191,12 @@ class TrafficController(
         "p95" to quantile(totals.buckets, 95),
         "max_ms" to totals.maxMs,
     )
+
+    /** 지도의 선 하나(또는 그 선의 서버 하나 몫)의 수치 — 채워진 칸의 [statistics] 와 채우는 중인 칸의 요청 수(`filling_count`) */
+    private fun edgeStatistics(rows: List<TrafficEdgeTotals>): Map<String, Any?> {
+        val (filling, settled) = rows.partition { it.filling }
+        return statistics(settled.fold(TrafficTotals.EMPTY) { sum, row -> sum + row.totals }) + ("filling_count" to filling.sumOf { it.totals.count })
+    }
 
     private fun quantile(buckets: List<Long>, percent: Int): Map<String, Long>? = TrafficDistribution.quantile(buckets, percent)?.let {
         if (it.atMostMs != null) mapOf("le_ms" to it.atMostMs) else mapOf("gt_ms" to requireNotNull(it.overMs))
