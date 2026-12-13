@@ -153,6 +153,53 @@ class TrafficHttpEngineTest {
     }
 
     @Test
+    fun `지도의 HTTP 응답 JSON 에 선마다 by_server 가 서버마다 실리고 칸의 이름은 명세와 같다`() {
+        val now = Instant.now().truncatedTo(ChronoUnit.MILLIS)
+        val settledCell = TrafficRecords.cellStart(now).minusSeconds(120)        // 진도(now) − 30초보다 앞에서 끝난다 — 채워진 칸
+        val fillingCell = TrafficRecords.cellStart(now)                          // now 뒤에서 끝난다 — 채우는 중
+        val service = "by-server-target"                                         // 다른 테스트의 선과 섞이지 않는 이름
+        val sent = listOf(
+            "ci-agent-http-9" to TrafficRecords.segment(settledCell, listOf(200, 200, 503), durationsMs = listOf(30, 30, 700), service = service),
+            "ci-agent-http-10" to TrafficRecords.segment(fillingCell, listOf(200, 200), durationsMs = listOf(30, 30), service = service),
+        )
+        for ((server, segment) in sent) {
+            redis.opsForStream<String, String>().add(TRAFFIC_STREAM, TrafficRecords.fields(1, now, TrafficRecords.body(listOf(segment)), server = server,
+                generation = UUID.randomUUID().toString().replace("-", "").take(16)))
+        }
+        val edge = eventually(what = "두 서버의 칸이 지도에 나온다") {
+            val answer = data(call("GET", "/traffic/map?from=${settledCell.minusSeconds(30)}&to=${now.plusSeconds(31)}"))
+            @Suppress("UNCHECKED_CAST")
+            val servers = (answer["servers"] as List<Map<String, Any?>>).filter { it["read_progress_at"] == now.toString() }.map { it["server"] }
+            @Suppress("UNCHECKED_CAST")
+            (answer["edges"] as List<Map<String, Any?>>).singleOrNull { it["service"] == service && it["caller"] == "front" }
+                ?.takeIf { servers.containsAll(sent.map { it.first }) }
+        }
+        assertEquals(setOf("service", "caller", "class", "count", "status", "error_rate", "p50", "p95", "max_ms", "filling_count", "by_server"), edge.keys)
+        @Suppress("UNCHECKED_CAST")
+        val shares = edge["by_server"] as List<Map<String, Any?>>
+        assertEquals(listOf("ci-agent-http-10", "ci-agent-http-9"), shares.map { it["server"] }, "서버 이름의 글자 차례")
+        for (share in shares) {
+            assertEquals(setOf("server", "count", "filling_count", "status", "error_rate", "p50", "p95", "max_ms"), share.keys, "JSON 의 서버별 몫의 칸: $share")
+            @Suppress("UNCHECKED_CAST")
+            assertEquals(setOf("2xx", "3xx", "4xx", "5xx", "other"), (share["status"] as Map<String, Any?>).keys)
+        }
+        val (filling, settled) = shares
+        assertEquals(listOf(0, 2), listOf((filling["count"] as Number).toInt(), (filling["filling_count"] as Number).toInt()))
+        assertNull(filling["error_rate"], "채워진 칸이 없는 서버의 오류율은 null 로 실린다")
+        assertNull(filling["p50"])
+        assertNull(filling["max_ms"])
+        assertEquals(listOf(3, 0), listOf((settled["count"] as Number).toInt(), (settled["filling_count"] as Number).toInt()))
+        assertEquals(1.0 / 3, (settled["error_rate"] as Number).toDouble(), 1e-12)
+        assertEquals(mapOf("le_ms" to 50), settled["p50"])
+        assertEquals(mapOf("le_ms" to 1000), settled["p95"])
+        assertEquals(700, (settled["max_ms"] as Number).toInt())
+        @Suppress("UNCHECKED_CAST")
+        assertEquals(1, ((settled["status"] as Map<String, Any?>)["5xx"] as Number).toInt())
+        assertEquals((edge["count"] as Number).toInt(), shares.sumOf { (it["count"] as Number).toInt() })
+        assertEquals((edge["filling_count"] as Number).toInt(), shares.sumOf { (it["filling_count"] as Number).toInt() })
+    }
+
+    @Test
     fun `통신 5분 묶음과 보관 삭제가 예약 실행에 배선되어 헬스에 결과가 남는다`() {
         val health = eventually(Duration.ofSeconds(15), "5분 묶음 · 보관의 결과가 헬스에 남는다") {
             traffic().takeIf { it["last_rollup_at"] != "" && it["last_retention_at"] != "" }

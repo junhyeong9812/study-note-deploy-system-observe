@@ -49,6 +49,9 @@ class TrafficControllerTest {
     @Suppress("UNCHECKED_CAST")
     private fun errorCode(response: ResponseEntity<out Any>) = ((response.body as Map<String, Any?>)["error"] as Map<String, Any?>)["code"]
 
+    @Suppress("UNCHECKED_CAST")
+    private fun edgesWithoutByServer(data: Map<String, Any?>) = (data["edges"] as List<Map<String, Any?>>).map { it - "by_server" }
+
     private fun buckets(vararg pairs: Pair<Int, Long>) = LongArray(20).also { array -> pairs.forEach { (index, value) -> array[index] = value } }.toList()
 
     private fun cell(server: String, start: Instant, count: Long, status5xx: Long = 0, buckets: List<Long> = buckets(3 to count), maxMs: Long? = 40,
@@ -131,7 +134,8 @@ class TrafficControllerTest {
                     "status" to mapOf("2xx" to 4L, "3xx" to 0L, "4xx" to 0L, "5xx" to 0L, "other" to 0L), "error_rate" to 0.0,
                     "p50" to null, "p95" to null, "max_ms" to null, "filling_count" to 0L),
             ),
-            data["edges"],
+            // 서버별 몫(by_server)은 따로 덧붙은 칸이다 — 여기서는 선의 기존 칸만 견준다
+            edgesWithoutByServer(data),
         )
     }
 
@@ -201,6 +205,202 @@ class TrafficControllerTest {
         )
         reader.spans = { listOf(TrafficSpan("ci-agent-158", line)) }
         assertEquals(false, data(controller.requests(request(), "req-1", now))["truncated"])
+    }
+
+    // ── 지도의 서버별 몫(by_server) ──────────────────────────────────────────────────────────────────────────────
+
+    /** 서버별 몫의 한 줄에 있는 칸 — 명세(traffic-map-flow 2절 task 01 · 9절)의 꼴 */
+    private val serverShareFields = setOf("server", "count", "filling_count", "status", "error_rate", "p50", "p95", "max_ms")
+    /** 선의 기존 칸(by_server 를 더하기 전의 답) */
+    private val edgeFields = setOf("service", "caller", "class", "count", "status", "error_rate", "p50", "p95", "max_ms", "filling_count")
+    private val statusKeys = listOf("2xx", "3xx", "4xx", "5xx", "other")
+
+    /** 읽기 진도 04:09:00 → 경계 04:08:30. 04:08:00 에 시작하는 칸까지 채워진 칸이고 04:08:30 에 시작하는 칸은 채우는 중 */
+    private val readProgressAt = Instant.parse("2026-11-25T04:09:00Z")
+    private val settledEarlier = Instant.parse("2026-11-25T04:07:30Z")
+    private val settledLast = Instant.parse("2026-11-25T04:08:00Z")
+    private val fillingStart = Instant.parse("2026-11-25T04:08:30Z")
+
+    private fun progressOf(vararg servers: String) = servers.map { TrafficServerProgress(it, readProgressAt, now.minusSeconds(20), 0, now.minusSeconds(20)) }
+
+    private fun statusOf(status2xx: Long = 0, status3xx: Long = 0, status4xx: Long = 0, status5xx: Long = 0, other: Long = 0) =
+        mapOf("2xx" to status2xx, "3xx" to status3xx, "4xx" to status4xx, "5xx" to status5xx, "other" to other)
+
+    /** 상태를 칸마다 정해 만드는 칸 — 요청 수는 상태별 수의 합 */
+    private fun cellWithStatus(server: String, start: Instant, status: TrafficStatusCounts, buckets: List<Long>, maxMs: Long?,
+                               service: String = "backend", caller: String = "front", trafficClass: TrafficClass = TrafficClass.REQUEST) =
+        TrafficCell(server, start, Duration.ofSeconds(30), service, caller, trafficClass,
+            TrafficTotals(status.status2xx + status.status3xx + status.status4xx + status.status5xx + status.other, status, buckets, maxMs))
+
+    @Suppress("UNCHECKED_CAST")
+    private fun edgeList(data: Map<String, Any?>) = data["edges"] as List<Map<String, Any?>>
+
+    @Suppress("UNCHECKED_CAST")
+    private fun serverShares(edge: Map<String, Any?>) = edge["by_server"] as List<Map<String, Any?>>
+
+    private fun edgeOf(data: Map<String, Any?>, service: String, caller: String, trafficClass: String = "request") =
+        edgeList(data).single { it["service"] == service && it["caller"] == caller && it["class"] == trafficClass }
+
+    @Test
+    fun `선마다 받은 서버별 수를 낸다`() {
+        reader.progress = progressOf("ci-agent-9", "ci-agent-10")
+        // 저장소가 주는 차례는 서버 이름순이 아니다(ci-agent-9 를 먼저) — 답은 서버 이름의 글자 차례
+        reader.cellRows = { listOf(
+            cell("ci-agent-9", settledEarlier, count = 10, status5xx = 1, buckets = buckets(0 to 9L, 5 to 1L), maxMs = 300),
+            cell("ci-agent-9", settledLast, count = 6, buckets = buckets(2 to 6L), maxMs = 20),
+            cell("ci-agent-9", settledLast, count = 4, service = "observe", caller = "alert", trafficClass = TrafficClass.HEALTH, buckets = List(20) { 0L }, maxMs = null),
+            cell("ci-agent-10", settledLast, count = 4, status5xx = 2, buckets = buckets(7 to 4L), maxMs = 900),
+            cell("ci-agent-10", fillingStart, count = 3, status5xx = 3, buckets = buckets(19 to 3L), maxMs = 500_000),
+        ) }
+        val data = data(controller.map(request(), null, null, now))
+
+        val requestEdge = edgeOf(data, "backend", "front")
+        assertEquals(
+            listOf(
+                mapOf("server" to "ci-agent-10", "count" to 4L, "filling_count" to 3L, "status" to statusOf(status2xx = 2, status5xx = 2),
+                    "error_rate" to 0.5, "p50" to mapOf("le_ms" to 1000L), "p95" to mapOf("le_ms" to 1000L), "max_ms" to 900L),
+                mapOf("server" to "ci-agent-9", "count" to 16L, "filling_count" to 0L, "status" to statusOf(status2xx = 15, status5xx = 1),
+                    "error_rate" to 1.0 / 16, "p50" to mapOf("le_ms" to 5L), "p95" to mapOf("le_ms" to 250L), "max_ms" to 300L),
+            ),
+            serverShares(requestEdge),
+            "두 서버가 받은 선의 서버별 몫 — 서버마다 그 서버의 칸만으로 낸 수 · 상태 · 오류율 · 분포 · 최대, 채우는 중은 그 서버의 filling_count 에만",
+        )
+        // 한 서버만 받은 선(헬스)은 한 줄 — 분포가 없으면 백분위 · 최대는 선에서처럼 null
+        assertEquals(
+            listOf(mapOf("server" to "ci-agent-9", "count" to 4L, "filling_count" to 0L, "status" to statusOf(status2xx = 4), "error_rate" to 0.0,
+                "p50" to null, "p95" to null, "max_ms" to null)),
+            serverShares(edgeOf(data, "observe", "alert", "health")),
+        )
+        for (edge in edgeList(data)) for (share in serverShares(edge)) assertEquals(serverShareFields, share.keys, "서버별 몫의 칸 이름: $share")
+    }
+
+    @Test
+    fun `채우는 중인 칸만 받은 서버는 그 몫의 수가 0 이고 오류율 · 백분위 · 최대가 null 이다`() {
+        reader.progress = progressOf("ci-agent-9")                          // ci-agent-12 는 읽기 진도가 없다 — 그 서버의 칸은 모두 채우는 중
+        reader.cellRows = { listOf(
+            cell("ci-agent-9", settledLast, count = 5, status5xx = 1, buckets = buckets(3 to 5L), maxMs = 45),
+            cell("ci-agent-9", fillingStart, count = 2, buckets = buckets(3 to 2L), maxMs = 41),
+            cell("ci-agent-12", Instant.parse("2026-11-25T04:06:00Z"), count = 7, status5xx = 7, buckets = buckets(19 to 7L), maxMs = 700_000),
+        ) }
+        val edge = edgeOf(data(controller.map(request(), null, null, now)), "backend", "front")
+        val fillingOnly = serverShares(edge).single { it["server"] == "ci-agent-12" }
+        assertEquals(
+            mapOf("server" to "ci-agent-12", "count" to 0L, "filling_count" to 7L, "status" to statusOf(), "error_rate" to null,
+                "p50" to null, "p95" to null, "max_ms" to null),
+            fillingOnly,
+            "채우는 중인 칸의 수치(5xx 7 · 700초)가 서버의 몫에 들었거나 몫이 빠졌다",
+        )
+        assertEquals(
+            mapOf("server" to "ci-agent-9", "count" to 5L, "filling_count" to 2L, "status" to statusOf(status2xx = 4, status5xx = 1), "error_rate" to 0.2,
+                "p50" to mapOf("le_ms" to 50L), "p95" to mapOf("le_ms" to 50L), "max_ms" to 45L),
+            serverShares(edge).single { it["server"] == "ci-agent-9" },
+        )
+        assertEquals(listOf("ci-agent-12", "ci-agent-9"), serverShares(edge).map { it["server"] })
+        assertEquals(9L, edge["filling_count"])
+        assertEquals(5L, edge["count"])
+    }
+
+    @Test
+    fun `서버별 수의 합은 선의 수와 같다`() {
+        reader.progress = progressOf("ci-agent-9", "ci-agent-10", "ci-agent-2")   // ci-agent-12 는 진도가 없다
+        val servers = listOf("ci-agent-9", "ci-agent-10", "ci-agent-2", "ci-agent-12")
+        val lines = listOf(Triple("backend", "front", TrafficClass.REQUEST), Triple("backend", "admin", TrafficClass.REQUEST),
+            Triple("observe", "alert", TrafficClass.HEALTH), Triple("llm-wrapper", "backend", TrafficClass.STREAM))
+        val starts = listOf(settledEarlier, settledLast, fillingStart)
+        reader.cellRows = { buildList {
+            for ((serverIndex, server) in servers.withIndex()) for ((lineIndex, line) in lines.withIndex()) for ((startIndex, start) in starts.withIndex()) {
+                val seed = serverIndex * 7L + lineIndex * 3L + startIndex
+                if (seed % 4 == 3L) continue                                     // 어떤 서버는 어떤 선 · 칸을 받지 않는다
+                val status = TrafficStatusCounts(1 + seed % 5, seed % 2, seed % 3, seed % 4, seed % 2)
+                val total = status.status2xx + status.status3xx + status.status4xx + status.status5xx + status.other
+                val isRequest = line.third == TrafficClass.REQUEST
+                add(cellWithStatus(server, start, status, if (isRequest) buckets((seed % 20).toInt() to total) else List(20) { 0L },
+                    if (isRequest) 10 + seed else null, line.first, line.second, line.third))
+            }
+        } }
+        val edges = edgeList(data(controller.map(request(), null, null, now)))
+        assertEquals(lines.size, edges.size)
+        for (edge in edges) {
+            val label = "${edge["service"]}/${edge["caller"]}/${edge["class"]}"
+            val shares = serverShares(edge)
+            assertTrue(shares.size >= 2, "$label — 여러 서버가 받은 선이어야 한다")
+            assertEquals(edge["count"], shares.sumOf { it["count"] as Long }, "$label count")
+            assertEquals(edge["filling_count"], shares.sumOf { it["filling_count"] as Long }, "$label filling_count")
+            @Suppress("UNCHECKED_CAST")
+            for (key in statusKeys) assertEquals((edge["status"] as Map<String, Any?>)[key], shares.sumOf { (it["status"] as Map<String, Any?>)[key] as Long }, "$label status.$key")
+        }
+        // 사례의 세기 — 채우는 중 · 채워진 칸이 모두 들었다(합의 검사가 0 끼리의 비교로 통과하지 않게)
+        assertTrue(edges.all { (it["count"] as Long) > 0 && (it["filling_count"] as Long) > 0 }, "사례가 약하다: $edges")
+    }
+
+    @Test
+    fun `여러 서버가 받은 선은 서버마다 갈린다`() {
+        reader.progress = progressOf("ci-agent-9", "ci-agent-10", "ci-agent-2")
+        reader.cellRows = { listOf(
+            cell("ci-agent-9", settledLast, count = 1),
+            cell("ci-agent-2", settledLast, count = 20),
+            cell("ci-agent-10", settledEarlier, count = 300),
+            cell("ci-agent-10", settledLast, count = 4000),                                                   // 같은 서버의 칸 둘은 한 줄로
+            cell("ci-agent-2", settledLast, count = 5, service = "llm-wrapper", caller = "backend"),          // 한 서버만 받은 선
+            cell("ci-agent-9", settledLast, count = 60, caller = "admin"),                                    // 같은 서비스 · 다른 호출자는 다른 선
+            cell("ci-agent-9", settledLast, count = 7, trafficClass = TrafficClass.HEALTH, buckets = List(20) { 0L }, maxMs = null),  // 같은 선 · 다른 갈래
+        ) }
+        val data = data(controller.map(request(), null, null, now))
+        fun shares(service: String, caller: String, trafficClass: String = "request") =
+            serverShares(edgeOf(data, service, caller, trafficClass)).map { it["server"] to it["count"] }
+        assertEquals(listOf("ci-agent-10" to 4300L, "ci-agent-2" to 20L, "ci-agent-9" to 1L), shares("backend", "front"), "서버 이름의 글자 차례로 서버마다 한 줄")
+        assertEquals(listOf("ci-agent-2" to 5L), shares("llm-wrapper", "backend"))
+        assertEquals(listOf("ci-agent-9" to 60L), shares("backend", "admin"))
+        assertEquals(listOf("ci-agent-9" to 7L), shares("backend", "front", "health"))
+    }
+
+    @Test
+    fun `기존 칸과 선의 차례는 그대로다`() {
+        reader.progress = progressOf("ci-agent-9", "ci-agent-10")
+        reader.summaries = mapOf("ci-agent-9" to TrafficEntrySummary(emptyList(), 0))
+        // 저장소가 주는 차례를 뒤섞어 둔다 — 선은 서비스 · 호출자 · 갈래의 글자 차례
+        reader.cellRows = { listOf(
+            cell("ci-agent-10", settledLast, count = 2, service = "observe", caller = "alert", trafficClass = TrafficClass.HEALTH, buckets = List(20) { 0L }, maxMs = null),
+            cell("ci-agent-9", settledLast, count = 3, service = "backend", caller = "front", trafficClass = TrafficClass.STREAM, buckets = List(20) { 0L }, maxMs = null),
+            cell("ci-agent-9", fillingStart, count = 9, service = "backend", caller = "front"),
+            cell("ci-agent-10", settledLast, count = 8, status5xx = 2, service = "backend", caller = "front", buckets = buckets(4 to 8L), maxMs = 77),
+            cell("ci-agent-9", settledLast, count = 5, service = "backend", caller = "admin", buckets = buckets(1 to 5L), maxMs = 9),
+            cell("ci-agent-10", settledLast, count = 6, service = "backend", caller = "front", trafficClass = TrafficClass.HEALTH, buckets = List(20) { 0L }, maxMs = null),
+        ) }
+        val response = controller.map(request(), null, null, now)
+        assertEquals(200, response.statusCode.value())
+        val data = data(response)
+        assertEquals(setOf("from", "to", "servers", "edges"), data.keys, "답의 윗단 칸")
+        val edges = edgeList(data)
+        assertEquals(
+            listOf(Triple("backend", "admin", "request"), Triple("backend", "front", "health"), Triple("backend", "front", "request"),
+                Triple("backend", "front", "stream"), Triple("observe", "alert", "health")),
+            edges.map { Triple(it["service"], it["caller"], it["class"]) },
+            "선의 수와 차례",
+        )
+        for (edge in edges) assertEquals(edgeFields + "by_server", edge.keys, "선의 칸 = 기존 칸 + by_server: $edge")
+        // 한 서버만 받은 선은 선의 기존 칸 값이 그 서버의 몫과 같다 — 선의 값이 서버 몫 계산 때문에 바뀌지 않았다
+        val singleServerEdges = edges.filter { serverShares(it).size == 1 }
+        assertEquals(4, singleServerEdges.size)
+        for (edge in singleServerEdges) {
+            val share = serverShares(edge).single()
+            assertEquals(edge - setOf("service", "caller", "class", "by_server"), share - "server", "${edge["service"]}/${edge["caller"]}/${edge["class"]}")
+        }
+        val front = edgeOf(data, "backend", "front")
+        assertEquals(listOf("ci-agent-10", "ci-agent-9"), serverShares(front).map { it["server"] })
+        assertEquals(8L, front["count"])
+        assertEquals(9L, front["filling_count"])
+        assertEquals(0.25, front["error_rate"])
+        assertEquals(mapOf("le_ms" to 100L), front["p50"])
+        assertEquals(77L, front["max_ms"])
+    }
+
+    @Test
+    fun `선이 없으면 edges 는 빈 목록이다`() {
+        reader.progress = progressOf("ci-agent-9")
+        val data = data(controller.map(request(), null, null, now))
+        assertEquals(emptyList<Any?>(), data["edges"])
+        assertEquals(setOf("from", "to", "servers", "edges"), data.keys)
     }
 
     @Test
