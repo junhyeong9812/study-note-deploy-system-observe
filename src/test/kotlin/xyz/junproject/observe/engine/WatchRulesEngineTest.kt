@@ -19,6 +19,7 @@ import tools.jackson.databind.json.JsonMapper
 import xyz.junproject.observe.log.LogEntry
 import xyz.junproject.observe.log.LogStore
 import xyz.junproject.observe.log.StreamId
+import xyz.junproject.observe.logalert.LogAlertRound
 import xyz.junproject.observe.logalert.LogAlertStore
 import xyz.junproject.observe.logalert.LogPatternSettings
 import xyz.junproject.observe.threshold.ResourceThresholds
@@ -49,6 +50,7 @@ class WatchRulesEngineTest {
     @Autowired private lateinit var scheduler: ThreadPoolTaskScheduler
     @Autowired private lateinit var thresholdRound: ThresholdRound
     @Autowired private lateinit var logAlertStore: LogAlertStore
+    @Autowired private lateinit var logAlertRound: LogAlertRound
     @Autowired private lateinit var patternSettings: LogPatternSettings
 
     private val http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()
@@ -99,13 +101,12 @@ class WatchRulesEngineTest {
         throw IllegalStateException()
     }
 
-    /** 뜬 직후의 무소식 판정 한 바퀴가 끝나기를 기다린다 — 그 뒤로는 1시간 동안 판정이 상태 표를 다시 쓰지 않는다 */
-    @Suppress("UNCHECKED_CAST")
+    /**
+     * 뜬 직후의 무소식 판정 한 바퀴가 끝나기를 기다린다(판정했든 — 다른 테스트의 앱이 같은 권고 잠금을 쥐어 — 건너뛰었든) — 그 뒤로는 1시간 동안
+     * 판정이 상태 표를 다시 쓰지 않는다
+     */
     private fun firstRoundDone() {
-        eventually("뜬 직후의 무소식 판정 한 바퀴") {
-            val health = envelope(call("/health", secret = null))
-            (health["log_alerts"] as? Map<String, Any?>)?.takeIf { (it["last_judged_at"] as? String)?.isNotEmpty() == true }
-        }
+        eventually("뜬 직후의 무소식 판정 한 바퀴") { logAlertRound.lastResult }
     }
 
     private val alphaOlder = Instant.parse("2026-12-14T08:00:00.111Z")
