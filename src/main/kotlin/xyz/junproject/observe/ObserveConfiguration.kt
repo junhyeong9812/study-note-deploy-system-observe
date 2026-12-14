@@ -491,13 +491,16 @@ class ObserveConfiguration {
             for (line in settings.startupLines()) if (line.contains("not using")) log.warn("observe:observe:{}", line) else log.info("observe:observe:{}", line)
         }
 
-    /** 로그 무수신 · 글자 규칙 판정의 상태 표 — 판정 · 알림 풀([thresholdJdbc])을 함께 쓴다(새 풀을 만들지 않는다) */
+    /**
+     * 로그 무수신 · 글자 규칙 판정의 상태 표 — 판정 · 알림 풀([thresholdJdbc])을 함께 쓴다(새 풀을 만들지 않는다).
+     * 어드민의 감시 규칙 조회(`GET /watch/rules` 의 무수신 상태)는 지표 조회 풀([metricQueryJdbc])로 — `firing` 과 같은 자리
+     */
     @Bean
     fun logAlertStore(
         @Value("\${observe.db.url}") url: String,
         @Value("\${observe.db.user}") user: String,
         @Value("\${observe.db.password}") password: String,
-    ) = LogAlertStore(thresholdJdbc(url, user, password))
+    ) = LogAlertStore(thresholdJdbc(url, user, password), query = metricQueryJdbc(url, user, password))
 
     /**
      * 로그 무수신 판정 — 판정은 이 프로세스가 뜬 지 warm-up(`observe.log-alerts.warm-up`, 기본 3분)이 지나고, 로그 수집의 마지막 성공 바퀴가
