@@ -8,16 +8,21 @@ import org.springframework.http.ResponseEntity
 import org.springframework.jdbc.UncategorizedSQLException
 import org.springframework.mock.web.MockHttpServletRequest
 import tools.jackson.databind.json.JsonMapper
+import xyz.junproject.observe.logalert.LogAlertRound
 import xyz.junproject.observe.logalert.LogAlertSettings
+import xyz.junproject.observe.logalert.LogJudgeResult
+import xyz.junproject.observe.logalert.LogReceipts
 import xyz.junproject.observe.logalert.LogPattern
 import xyz.junproject.observe.logalert.LogPatternSettings
 import xyz.junproject.observe.logalert.LogRuleState
+import xyz.junproject.observe.logalert.LogRuleStateStore
 import xyz.junproject.observe.logalert.LogSilentJudge
 import xyz.junproject.observe.logalert.LogSilentStatus
 import xyz.junproject.observe.logalert.WatchedService
 import xyz.junproject.observe.threshold.AlertSeverity
 import xyz.junproject.observe.threshold.LogRule
 import xyz.junproject.observe.threshold.ResourceThresholds
+import xyz.junproject.observe.threshold.RoundOutcome
 import java.sql.SQLException
 import java.time.Duration
 import java.time.Instant
@@ -25,6 +30,7 @@ import java.time.Instant
 /**
  * 걸려 있는 감시 규칙 `GET /watch/rules` — 명세(traffic-map-flow task 03a)와 README "걸려 있는 감시 규칙"의 표가 기대값의 출처.
  * 상태 읽기는 가짜([FakeLogSilentStatus]) — 응답의 꼴 · 차례 · 값과 로그 표를 읽는가를 본다(실제 DB 를 거친 것은 `engine/WatchRulesEngineTest`).
+ * 판정이 지금 도는가는 실제 [LogAlertRound] 에 가짜 저장소를 붙여 문([gateOpen])을 열고 닫으며 본다.
  */
 class WatchRulesControllerTest {
     private class FakeLogSilentStatus : LogSilentStatus {
@@ -71,12 +77,25 @@ class WatchRulesControllerTest {
     private val emptyPatternSettings = LogPatternSettings(emptyList(), emptyList())
 
     private val status = FakeLogSilentStatus()
+
+    /** 판정의 문 — 열려 있으면 판정 바퀴가 실제로 판정한다 */
+    private var gateOpen = false
+    private val judgingStore = object : LogRuleStateStore {
+        override fun judgeRound(now: Instant, judge: (previous: List<LogRuleState>) -> LogJudgeResult) = RoundOutcome(true, 0)
+    }
+    private val receipts = object : LogReceipts {
+        override fun lastReceived(services: Collection<String>): Map<String, Instant?> = services.associateWith { null }
+        override fun lastReceivedAny(): Instant? = null
+        override fun silentServers(): Set<String> = emptySet()
+    }
+    private fun round(logSettings: LogAlertSettings = watchedSettings) =
+        LogAlertRound(logSettings, judgingStore, receipts, LogSilentJudge(logSettings)) { gateOpen }
     private val json = JsonMapper.builder().build()
 
     private fun controller(
         thresholds: ResourceThresholds = customThresholds, logSettings: LogAlertSettings = watchedSettings,
-        patterns: LogPatternSettings = patternSettings, secret: String = "the-secret",
-    ) = WatchRulesController(thresholds, logSettings, patterns, status, secret)
+        patterns: LogPatternSettings = patternSettings, secret: String = "the-secret", logAlertRound: LogAlertRound = round(logSettings),
+    ) = WatchRulesController(thresholds, logSettings, patterns, status, logAlertRound, secret)
 
     private fun request(secret: String? = "the-secret") =
         MockHttpServletRequest("GET", "/watch/rules").apply { if (secret != null) addHeader("X-Observe-Secret", secret) }
@@ -214,7 +233,7 @@ class WatchRulesControllerTest {
         status.lastReceivedAny = anyLast
 
         val logSilent = data(controller().rules(request())).child("log_silent")
-        assertEquals(setOf("services", "all"), logSilent.keys)
+        assertEquals(setOf("judging", "last_judged_at", "services", "all"), logSilent.keys)
         val services = logSilent.rows("services")
         assertEquals(listOf("zeta", "alpha", "mid"), services.map { it["service"] }, "설정의 차례")
         for (row in services) assertEquals(setOf("service", "server", "threshold_ms", "firing", "since", "last_received_at"), row.keys)
@@ -260,6 +279,43 @@ class WatchRulesControllerTest {
         assertNull(all["last_received_at"])
     }
 
+    @Test
+    fun `로그 무소식 감시의 대상과 상태를 낸다 - 판정이 보류 중이면 judging 은 false 이고 상태 줄의 firing 은 마지막 판정의 값 그대로다`() {
+        status.states = listOf(LogRuleState("zeta", LogRule.SILENT, false, null, null, null))
+        val opened = Instant.parse("2026-12-14T10:00:00.250Z")
+        val held = Instant.parse("2026-12-14T10:05:00.750Z")
+        val oneRound = round()
+
+        // 뜬 뒤 한 번도 판정하지 않았다 — 보류 중에 앞 상태를 다시 쓴 바퀴는 판정으로 세지 않는다
+        oneRound.judgeOnce(held)
+        val beforeAny = data(controller(logAlertRound = oneRound).rules(request())).child("log_silent")
+        assertEquals(false, beforeAny["judging"])
+        assertTrue(beforeAny.containsKey("last_judged_at") && beforeAny["last_judged_at"] == null, "$beforeAny")
+        assertEquals(false, beforeAny.rows("services").first { it["service"] == "zeta" }["firing"], "상태 줄의 값은 그대로 나온다")
+
+        // 문이 열려 한 번 판정한 뒤 다시 보류
+        gateOpen = true
+        oneRound.judgeOnce(opened)
+        gateOpen = false
+        oneRound.judgeOnce(held)
+        val logSilent = data(controller(logAlertRound = oneRound).rules(request())).child("log_silent")
+        assertEquals(false, logSilent["judging"], "보류 중인데 판정 중으로 보인다: $logSilent")
+        assertEquals(opened.toString(), logSilent["last_judged_at"], "마지막으로 실제 판정한 시각(보류 바퀴의 시각이 아니다)")
+        assertEquals(false, logSilent.rows("services").first { it["service"] == "zeta" }["firing"])
+        // 대조: 헬스의 시각은 보류 바퀴도 센다 — 위의 값이 그것과 다른 출처다
+        assertEquals(held.toString(), oneRound.health(held)["last_judged_at"])
+    }
+
+    @Test
+    fun `로그 무소식 감시의 대상과 상태를 낸다 - 판정이 돌면 judging 은 true 이고 last_judged_at 은 그 판정의 시각이다`() {
+        gateOpen = true
+        val judgedAt = Instant.parse("2026-12-14T11:00:00.125Z")
+        val oneRound = round().also { it.judgeOnce(judgedAt) }
+        val logSilent = data(controller(logAlertRound = oneRound).rules(request())).child("log_silent")
+        assertEquals(true, logSilent["judging"])
+        assertEquals(judgedAt.toString(), logSilent["last_judged_at"])
+    }
+
     // ── 글자 규칙의 글자는 싣지 않는다 ──────────────────
 
     @Test
@@ -292,6 +348,17 @@ class WatchRulesControllerTest {
         // 대조: 감시하는 것이 있으면 읽는다
         controller().rules(request())
         assertTrue(status.touched >= 1, "설정이 있는데 읽지 않았다 — 0 을 센 장치가 부름을 세지 못한다")
+    }
+
+    @Test
+    fun `감시하지 않는 것은 빈 목록이다 - 무소식 감시가 꺼져 있으면 judging 은 false 이고 last_judged_at 은 null 이다`() {
+        gateOpen = true   // 문이 열려 있어도 판정이 돌지 않는다
+        val offRound = round(emptyLogSettings).also { it.judgeOnce(Instant.parse("2026-12-14T11:00:00Z")) }
+        val logSilent = data(controller(logSettings = emptyLogSettings, logAlertRound = offRound).rules(request())).child("log_silent")
+        assertEquals(setOf("judging", "last_judged_at", "services", "all"), logSilent.keys)
+        assertEquals(false, logSilent["judging"])
+        assertTrue(logSilent.containsKey("last_judged_at") && logSilent["last_judged_at"] == null, "$logSilent")
+        assertEquals(0, status.touched)
     }
 
     @Test

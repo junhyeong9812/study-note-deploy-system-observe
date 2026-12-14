@@ -245,6 +245,17 @@ class WatchRulesEngineTest {
         assertEquals(otherNewest.toString(), all["last_received_at"], "전체의 마지막 수신은 어느 서비스든 가장 새 줄")
     }
 
+    @Test
+    fun `로그 무소식 감시의 대상과 상태를 낸다 - 판정이 보류 중이면 judging 은 false 이고 last_judged_at 은 null 이다`() {
+        prepareData()
+        val logSilent = rules().child("log_silent")
+        assertEquals(setOf("judging", "last_judged_at", "services", "all"), logSilent.keys)
+        assertEquals(false, logSilent["judging"], "warm-up(1시간) 중인데 판정 중으로 보인다: $logSilent")
+        assertTrue(logSilent.containsKey("last_judged_at") && logSilent["last_judged_at"] == null, "뜬 뒤 실제로 판정한 적이 없다: $logSilent")
+        // 상태 줄의 값은 그대로 나온다 — 보류임은 위의 두 칸으로 안다
+        assertEquals(false, logSilent.rows("services").first { it["service"] == "alpha" }["firing"])
+    }
+
     // ── 글자 규칙의 글자는 싣지 않는다 ──────────────────
 
     @Test
