@@ -112,6 +112,67 @@ class TrafficMapEngineTest {
         }
     }
 
+    /** 원본 칸 하나를 SQL 로 — 서버 · 칸 시작 · 선 · 2xx · 5xx · 분포의 칸 번호 하나 · 최대 */
+    private fun insertCell(server: String, bucketStart: Instant, status2xx: Long, status5xx: Long = 0, bucketIndex: Int = 3, maxMs: Long = 40,
+                           service: String = "backend", caller: String = "front", sequence: Long = 1) {
+        val buckets = LongArray(20).also { it[bucketIndex] = status2xx + status5xx }.joinToString(",")
+        insertCells("""INSERT INTO {schema}.traffic_segment (server, bucket_ms, service, caller, class, count, status_2xx, status_3xx, status_4xx, status_5xx,
+                         status_other, buckets, max_ms, generation, seq, received_ms)
+                       VALUES (?, ?, ?, ?, 'request', ?, ?, 0, 0, ?, 0, ARRAY[$buckets]::bigint[], ?, 'aaaaaaaaaaaaaaaa', ?, ?)""",
+            server, bucketStart.toEpochMilli(), service, caller, status2xx + status5xx, status2xx, status5xx, maxMs, sequence, now.toEpochMilli())
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun serverShares(edge: Map<String, Any?>) = edge["by_server"] as List<Map<String, Any?>>
+
+    private fun statusOf(status2xx: Long = 0, status5xx: Long = 0) = mapOf("2xx" to status2xx, "3xx" to 0L, "4xx" to 0L, "5xx" to status5xx, "other" to 0L)
+
+    @Test
+    fun `같은 선을 받은 서버 셋의 칸은 DB 에서 읽어도 서버마다 갈리고 서버별 수의 합은 선의 수와 같다`() {
+        // 진도: 셋 다 now → 경계 now − 30초. ci-agent-2 는 진도가 없다(모든 칸이 채우는 중)
+        for (server in listOf("ci-agent-9", "ci-agent-10", "ci-agent-30")) progress(server, now)
+        val from = now.minus(Duration.ofMinutes(5))
+        insertCell("ci-agent-9", now.minusSeconds(120), status2xx = 9, status5xx = 1, bucketIndex = 0, maxMs = 4)
+        insertCell("ci-agent-9", now.minusSeconds(90), status2xx = 6, bucketIndex = 2, maxMs = 20)
+        insertCell("ci-agent-9", now.minusSeconds(90), status2xx = 1, bucketIndex = 2, maxMs = 22, sequence = 2)   // 같은 칸의 원본 행이 둘
+        insertCell("ci-agent-10", now.minusSeconds(60), status2xx = 2, status5xx = 2, bucketIndex = 7, maxMs = 900)
+        insertCell("ci-agent-10", now.minusSeconds(30), status2xx = 3, bucketIndex = 7, maxMs = 950)              // 채우는 중(끝 = now)
+        insertCell("ci-agent-30", now.minusSeconds(150), status2xx = 5, bucketIndex = 4, maxMs = 70)
+        insertCell("ci-agent-2", now.minusSeconds(200), status2xx = 1, status5xx = 6, bucketIndex = 19, maxMs = 400_000)
+        // 기간 밖 — from 바로 앞에서 시작하는 칸 · to 에서 시작하는 칸은 어느 서버의 몫에도 들지 않는다
+        insertCell("ci-agent-9", from.minusSeconds(30), status2xx = 1000, maxMs = 1)
+        insertCell("ci-agent-30", now, status2xx = 2000, maxMs = 1)
+        insertCell("ci-agent-outside", from.minusSeconds(30), status2xx = 3000, maxMs = 1)                         // 기간 밖에만 칸이 있는 서버
+        // 다른 선 — 한 서버만 받았다
+        insertCell("ci-agent-30", now.minusSeconds(120), status2xx = 8, maxMs = 33, service = "llm-wrapper", caller = "backend")
+
+        val edges = edges(from, now)
+        assertEquals(listOf("backend" to "front", "llm-wrapper" to "backend"), edges.map { it["service"] to it["caller"] })
+        val edge = edges.first()
+        assertEquals(
+            listOf(
+                mapOf("server" to "ci-agent-10", "count" to 4L, "filling_count" to 3L, "status" to statusOf(2, 2), "error_rate" to 0.5,
+                    "p50" to mapOf("le_ms" to 1000L), "p95" to mapOf("le_ms" to 1000L), "max_ms" to 900L),
+                mapOf("server" to "ci-agent-2", "count" to 0L, "filling_count" to 7L, "status" to statusOf(), "error_rate" to null,
+                    "p50" to null, "p95" to null, "max_ms" to null),
+                mapOf("server" to "ci-agent-30", "count" to 5L, "filling_count" to 0L, "status" to statusOf(5), "error_rate" to 0.0,
+                    "p50" to mapOf("le_ms" to 100L), "p95" to mapOf("le_ms" to 100L), "max_ms" to 70L),
+                mapOf("server" to "ci-agent-9", "count" to 17L, "filling_count" to 0L, "status" to statusOf(16, 1), "error_rate" to 1.0 / 17,
+                    "p50" to mapOf("le_ms" to 5L), "p95" to mapOf("le_ms" to 25L), "max_ms" to 22L),
+            ),
+            serverShares(edge),
+            "기간 밖의 칸이 서버의 몫에 들었거나 서버마다 갈리지 않았다",
+        )
+        assertEquals(26L, edge["count"])
+        assertEquals(10L, edge["filling_count"])
+        assertEquals(edge["count"], serverShares(edge).sumOf { it["count"] as Long })
+        assertEquals(edge["filling_count"], serverShares(edge).sumOf { it["filling_count"] as Long })
+        @Suppress("UNCHECKED_CAST")
+        for (key in listOf("2xx", "3xx", "4xx", "5xx", "other"))
+            assertEquals((edge["status"] as Map<String, Any?>)[key], serverShares(edge).sumOf { (it["status"] as Map<String, Any?>)[key] as Long }, "status.$key")
+        assertEquals(listOf("ci-agent-30" to 8L), serverShares(edges[1]).map { it["server"] to it["count"] })
+    }
+
     @Test
     fun `같은 선이 두 서버에 걸치면 채우는 중의 경계는 칸마다 그 칸의 서버의 읽기 진도로 갈린다`() {
         // 진도: ci-agent-158 = now(경계 now − 30초) · ci-agent-164 = now − 2분(경계 now − 2분 30초)
@@ -183,7 +244,7 @@ class TrafficMapEngineTest {
             }
         assertEquals(5, expected.size)
         assertTrue(expected.all { (it["filling_count"] as Long) > 0 && (it["count"] as Long) > 0 }, "참조가 채우는 중 · 채워진 칸을 모두 담지 않았다")
-        assertEquals(expected, edges(from, now))
+        assertEquals(expected, edges(from, now).map { it - "by_server" })   // 서버별 몫(by_server)은 따로 덧붙은 칸 — 참조는 선의 기존 칸만 낸다
         // DB 에서 받아 오는 행은 선 · 서버 · 채우는 중마다 — 칸 수(약 7만 2천)가 아니다. 진도 · 요약을 읽는 행까지 넉넉히 더해 둔다
         fetchedRows.set(0)
         val response = countedController.map(MockHttpServletRequest("GET", "/traffic/map").apply { addHeader("X-Observe-Secret", "map-secret") },
