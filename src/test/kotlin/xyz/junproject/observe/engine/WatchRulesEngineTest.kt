@@ -256,6 +256,25 @@ class WatchRulesEngineTest {
         assertEquals(false, logSilent.rows("services").first { it["service"] == "alpha" }["firing"])
     }
 
+    @Test
+    fun `로그 무소식 감시의 대상과 상태를 낸다 - 상태 표에 모르는 규칙의 줄이 있어도 200 이고 다른 서비스의 상태가 그대로 나온다`() {
+        prepareData()
+        // 다른 판이 새 규칙 글자로 쓴 줄 — 같은 서비스(zeta)와 설정에 있는 서비스(alpha) 둘
+        jdbc.update("INSERT INTO log_rule_state (service, rule, firing, since_ms, last_notified_ms, last_received_ms) VALUES ('zeta','log_silent_future',true,1,1,1)")
+        jdbc.update("INSERT INTO log_rule_state (service, rule, firing, since_ms, last_notified_ms, last_received_ms) VALUES ('alpha','log_silent_future',true,1,1,1)")
+        try {
+            val logSilent = rules().child("log_silent")
+            val byService = logSilent.rows("services").associateBy { it["service"] }
+            assertTrue(byService.getValue("zeta").let { it.containsKey("firing") && it["firing"] == null }, "모르는 규칙의 줄이 zeta 의 상태가 됐다: $logSilent")
+            assertEquals(false, byService.getValue("alpha")["firing"])
+            assertEquals(true, byService.getValue("mid")["firing"])
+            assertEquals(midSince.toString(), byService.getValue("mid")["since"])
+            assertEquals(true, logSilent.child("all")["firing"])
+        } finally {
+            jdbc.update("DELETE FROM log_rule_state WHERE rule = 'log_silent_future'")
+        }
+    }
+
     // ── 글자 규칙의 글자는 싣지 않는다 ──────────────────
 
     @Test

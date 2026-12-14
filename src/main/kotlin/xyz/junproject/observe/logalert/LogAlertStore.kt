@@ -31,7 +31,7 @@ interface LogReceipts {
  * 표를 만들지도, 판정 잠금을 쥐지도 않는다.
  */
 interface LogSilentStatus {
-    /** 커밋된 무수신 상태 줄 전부 — 상태 표가 아직 없으면 빈 목록 */
+    /** 커밋된 무수신 상태 줄 전부(규칙이 [LogRule.SILENT] · [LogRule.SILENT_ALL] 인 줄만 — 다른 판이 쓴 모르는 규칙의 줄은 읽지 않는다) — 상태 표가 아직 없으면 빈 목록 */
     fun committedStates(): List<LogRuleState>
     /** 서비스마다 마지막으로 받은 로그의 시각(없으면 null) — 판정이 읽는 것과 같은 문장 */
     fun lastReceivedOf(services: Collection<String>): Map<String, Instant?>
@@ -166,7 +166,8 @@ class LogAlertStore(
     override fun lastReceivedAny(): Instant? = lastReceivedAnyVia(jdbc)
 
     override fun committedStates(): List<LogRuleState> = try {
-        query.query("SELECT * FROM log_rule_state ORDER BY service, rule", { row, _ -> row.toState() })
+        query.query("SELECT * FROM log_rule_state WHERE rule IN (?, ?) ORDER BY service, rule", { row, _ -> row.toState() },
+            LogRule.SILENT.wireName, LogRule.SILENT_ALL.wireName)
     } catch (error: DataAccessException) {
         if (generateSequence<Throwable>(error) { it.cause }.any { it is SQLException && it.sqlState == UNDEFINED_TABLE }) emptyList() else throw error
     }
