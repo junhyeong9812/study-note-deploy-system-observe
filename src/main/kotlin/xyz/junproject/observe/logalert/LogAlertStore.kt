@@ -27,14 +27,31 @@ interface LogReceipts {
 }
 
 /**
+ * 무수신 감시의 지금 상태를 보이는 읽기(`GET /watch/rules`) — 판정과 따로, 조회용 연결로 읽는다(판정 · 알림 연결이 다 잡혀도 답한다).
+ * 표를 만들지도, 판정 잠금을 쥐지도 않는다.
+ */
+interface LogSilentStatus {
+    /** 커밋된 무수신 상태 줄 전부(규칙이 [LogRule.SILENT] · [LogRule.SILENT_ALL] 인 줄만 — 다른 판이 쓴 모르는 규칙의 줄은 읽지 않는다) — 상태 표가 아직 없으면 빈 목록 */
+    fun committedStates(): List<LogRuleState>
+    /** 서비스마다 마지막으로 받은 로그의 시각(없으면 null) — 판정이 읽는 것과 같은 문장 */
+    fun lastReceivedOf(services: Collection<String>): Map<String, Instant?>
+    /** 어느 서비스든 마지막으로 받은 로그의 시각(없으면 null) */
+    fun lastReceivedOfAny(): Instant?
+}
+
+/**
  * PostgreSQL 저장소(`log_rule_state` — 열쇠 = 서비스 · 규칙, 자원 판정의 상태 표와 따로) — 판정 · 알림 풀을 쓴다(새 풀을 만들지 않는다).
  * 보낼 알림은 자원 알림과 같은 보낼 표에([ThresholdStore.insertAlerts] — 같은 고유 키는 한 건).
  * [judgeRound] 는 판정 잠금(자원 판정과 **다른** 권고 잠금 — 기다리지 않고 시도)을 얻은 자리만 한 트랜잭션에서 앞 상태를 읽어 판정하고 상태 전부와 알림을 기록한다.
  * 그 트랜잭션의 조회(판정이 그 안에서 읽는 마지막 로그 포함)는 [readTimeout] 에서 끊긴다 — 상한은 그 트랜잭션에만 걸려(`set_config(…, true)`) 연결에 남지 않는다.
  * 마지막 로그는 로그 표의 `stream_ms`(Redis 가 받은 시각)에서 서비스 색인으로 읽는다.
  */
-class LogAlertStore(private val jdbc: JdbcTemplate, private val readTimeout: Duration = Duration.ofSeconds(2)) : LogRuleStateStore, LogReceipts,
-    LogPatternStateStore, LogPatternLines {
+class LogAlertStore(
+    private val jdbc: JdbcTemplate,
+    private val readTimeout: Duration = Duration.ofSeconds(2),
+    /** [LogSilentStatus] 의 읽기가 쓰는 연결 — 기본값은 [jdbc](배선에서 지표 조회용 풀을 넘긴다). 판정의 읽기는 늘 [jdbc] */
+    private val query: JdbcTemplate = jdbc,
+) : LogRuleStateStore, LogReceipts, LogPatternStateStore, LogPatternLines, LogSilentStatus {
     private val dataSource = requireNotNull(jdbc.dataSource) { "JdbcTemplate 에 DataSource 가 없다" }
     private val transaction = TransactionTemplate(DataSourceTransactionManager(dataSource))
     private val outbox = ThresholdStore(jdbc)
@@ -143,14 +160,29 @@ class LogAlertStore(private val jdbc: JdbcTemplate, private val readTimeout: Dur
     }
 
     /** 서비스마다 마지막으로 받은 로그의 시각 — 이름이 정확히 같은 줄에서(서비스 색인의 첫 줄), 없으면 null */
-    override fun lastReceived(services: Collection<String>): Map<String, Instant?> = services.associateWith { service ->
-        jdbc.query("SELECT stream_ms FROM log_entry WHERE service = ? ORDER BY stream_ms DESC LIMIT 1", { row, _ -> row.getLong(1) }, service)
+    override fun lastReceived(services: Collection<String>): Map<String, Instant?> = lastReceivedVia(jdbc, services)
+
+    /** 어느 서비스든 마지막으로 받은 로그의 시각 — 없으면 null */
+    override fun lastReceivedAny(): Instant? = lastReceivedAnyVia(jdbc)
+
+    override fun committedStates(): List<LogRuleState> = try {
+        query.query("SELECT * FROM log_rule_state WHERE rule IN (?, ?) ORDER BY service, rule", { row, _ -> row.toState() },
+            LogRule.SILENT.wireName, LogRule.SILENT_ALL.wireName)
+    } catch (error: DataAccessException) {
+        if (generateSequence<Throwable>(error) { it.cause }.any { it is SQLException && it.sqlState == UNDEFINED_TABLE }) emptyList() else throw error
+    }
+
+    override fun lastReceivedOf(services: Collection<String>): Map<String, Instant?> = lastReceivedVia(query, services)
+
+    override fun lastReceivedOfAny(): Instant? = lastReceivedAnyVia(query)
+
+    private fun lastReceivedVia(template: JdbcTemplate, services: Collection<String>): Map<String, Instant?> = services.associateWith { service ->
+        template.query("SELECT stream_ms FROM log_entry WHERE service = ? ORDER BY stream_ms DESC LIMIT 1", { row, _ -> row.getLong(1) }, service)
             .firstOrNull()?.let(Instant::ofEpochMilli)
     }
 
-    /** 어느 서비스든 마지막으로 받은 로그의 시각 — 없으면 null */
-    override fun lastReceivedAny(): Instant? =
-        jdbc.query("SELECT stream_ms FROM log_entry ORDER BY stream_ms DESC, stream_seq DESC LIMIT 1", { row, _ -> row.getLong(1) })
+    private fun lastReceivedAnyVia(template: JdbcTemplate): Instant? =
+        template.query("SELECT stream_ms FROM log_entry ORDER BY stream_ms DESC, stream_seq DESC LIMIT 1", { row, _ -> row.getLong(1) })
             .firstOrNull()?.let(Instant::ofEpochMilli)
 
     /**

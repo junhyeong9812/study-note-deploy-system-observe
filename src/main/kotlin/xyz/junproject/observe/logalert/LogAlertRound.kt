@@ -47,6 +47,11 @@ class LogAlertRound(
 ) {
     @Volatile var lastResult: LogAlertRoundResult? = null; private set
     @Volatile var lastJudgedAt: Instant? = null; private set
+    /**
+     * 문이 열린 채로(보류가 아닌) 판정 바퀴가 돈 마지막 시각 — [lastJudgedAt] 은 보류 중에 앞 상태를 그대로 다시 쓴 바퀴도 세지만 이것은 세지 않는다.
+     * 이 프로세스의 메모리에만(뜬 뒤 아직 없으면 null)
+     */
+    @Volatile var lastOpenJudgedAt: Instant? = null; private set
 
     private val log = LoggerFactory.getLogger("observe")
 
@@ -68,6 +73,7 @@ class LogAlertRound(
                 judge.judge(LogJudgeInput(now, lastReceived, lastReceivedAny, judgingNow, silentServers), previous)
             }
             if (outcome.judged) lastJudgedAt = now
+            if (outcome.judged && judgingNow) lastOpenJudgedAt = now
             if (outcome.eventsCreated > 0) log.info("observe:observe:log alert round created {} alerts", outcome.eventsCreated)
             LogAlertRoundResult(now, outcome.judged, outcome.eventsCreated, null)
         } catch (error: Exception) {
@@ -77,6 +83,9 @@ class LogAlertRound(
         return result.also { lastResult = it }
     }
 
+    /** 지금 판정의 문이 열려 있는가 — 문을 묻다 실패하면 false(헬스의 `judging` 과 같은 값) */
+    fun judgingNow(now: Instant): Boolean = runCatching { judging(now) }.getOrDefault(false)
+
     /**
      * `log_alerts` 칸 — `{enabled, watched_services, watch_all, judging, last_judged_at, last_failure}`(시각 · 실패가 없으면 빈 글자)에 글자 규칙의 칸
      * ([LogPatternRound.health])을 더한다. DB 를 읽지 않는다
@@ -85,7 +94,7 @@ class LogAlertRound(
         "enabled" to settings.enabled,
         "watched_services" to settings.services.size,
         "watch_all" to (settings.allThreshold != null),
-        "judging" to runCatching { judging(now) }.getOrDefault(false),
+        "judging" to judgingNow(now),
         "last_judged_at" to (lastJudgedAt?.toString() ?: ""),
         "last_failure" to (lastResult?.failure ?: ""),
     ) + (patterns?.health() ?: emptyMap())

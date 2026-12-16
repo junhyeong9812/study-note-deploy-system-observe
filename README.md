@@ -33,6 +33,7 @@ front · backend · llm · 배포 시스템 ── XADD logs ──▶ Redis(bac
 | `POST /auth/attempts/rejected` | `X-Observe-Secret` | 자격 검증 전에 거절한 시도의 기록 |
 | `GET /auth/attempts` | `X-Observe-Secret` | 시도 기록 목록(최신순) |
 | `GET /auth/lock` | `X-Observe-Secret` | 지금의 잠금 상태(화면 표시용) |
+| `GET /watch/rules` | `X-Observe-Secret` | 지금 걸려 있는 감시 규칙(자원 규칙의 수치 · 로그 무수신 감시의 대상과 상태 · 글자 규칙의 이름) — 아래 "걸려 있는 감시 규칙" |
 
 `GET /logs` 의 조건(모두 선택):
 
@@ -541,6 +542,71 @@ ci-cd agent(서버마다, 30초쯤) ── XADD traffic ──▶ Redis ──�
 - 처음 본 순번이 낮아지면 진도를 다시 잇는 동안 읽기 진도가 잠시 뒤로 갈 수 있다(낮아진 처음 순번부터 틈 없이 이어진 곳까지).
 - 받은 열쇠가 7일 뒤 지워진 순번이 다시 오면 받은 수가 한 번 더 늘 수 있다 — 틈의 수는 0 아래로 내려가지 않는다.
 - `dropped` · `duplicates` · `cells_dropped` 는 이 프로세스가 뜬 뒤의 값이다.
+
+## 걸려 있는 감시 규칙
+
+### 조회 `GET /watch/rules`
+
+판정이 **지금 쓰고 있는** 규칙과 수치를 보인다 — 설정을 비워 기본값으로 판정 중이면 그 기본값이 나온다(자원 규칙은 늘 기본값이 있어 늘 나온다). 설정이 비어 감시하지 않는 것은 빈 배열이나 null 이다(값을 지어내지 않는다). 조건(입력)은 없다. 봉투 · 인증 · 오류는 지표 조회와 같다 — `X-Observe-Secret`(없거나 다르면 401 `unauthorized`, 서버의 `OBSERVE_SECRET` 이 비면 전부 거절) · DB 오류 503 `query_failed` · 시간 초과 504 `query_timeout`(10초 상한은 DB 문장 하나마다 걸린다 — 이 조회는 문장을 최대 (감시하는 서비스 수 + 2) 번 차례로 부르므로 요청 하나의 상한이 아니다) · 실패 `{success: false, error: {code}}`.
+
+- 자원 규칙이 **지금 넘어 있는가**는 이 조회에 없다 — `GET /metrics/latest` 의 `firing[]` 에서(`rule` 글자가 같다. 재시작은 `target` 이 컨테이너 이름). 이 조회는 규칙의 정의와 수치만 준다.
+- 로그 무수신 감시의 상태는 커밋된 판정 상태(`log_rule_state` 의 무수신 규칙 줄 — 다른 판이 쓴 모르는 규칙의 줄은 읽지 않는다)를, 마지막 로그 시각은 로그 표를 이 요청 때 읽는다 — 지표 조회용 연결로(판정 · 알림용 연결이 다 잡혀도 답한다 · 표를 만들지 않는다). 무수신 감시가 꺼져 있으면 DB 를 읽지 않는다.
+- **판정이 보류된 동안**(뜬 뒤 warm-up · 로그 수집이 실패하거나 밀리거나 멈춘 동안 — 위 "로그 무수신 알림") 판정은 앞 상태를 그대로 다시 쓰므로 상태 줄의 `firing` 은 **마지막 판정의 값**이지 지금의 사실이 아니다. 보류인가는 `log_silent.judging` 으로 안다 — `judging` 이 false 면 `firing` · `since` 를 "마지막 판정(`last_judged_at`) 때의 값"으로 읽는다(로그 수집이 멈춰 아무 로그도 안 들어와도 `firing:false` 가 남아 있을 수 있다). `judging` · `last_judged_at` 은 요청을 받은 자리(프로세스)의 판정에서 온다.
+- **글자 규칙의 찾는 글자는 응답 어디에도 싣지 않는다**(로그 내용의 일부와 같은 글자다). 알림 서버의 주소 · 비밀값 · 받아들이지 않은 설정 줄도 싣지 않는다.
+- 두 자리가 함께 떠 있는 배포 중에는 nginx 가 보낸 자리의 설정이 나온다(두 자리의 설정이 다르면 요청마다 다를 수 있다).
+
+응답 `data`:
+
+| 칸 | 타입 | 뜻 · null 의 뜻 |
+|---|---|---|
+| `resource_rules` | 객체 | 자원 규칙(위 "임계값과 알림") |
+| `resource_rules.remind_every_ms` | 정수 | 넘어 있는 채로 다시 알리는 간격(모든 자원 규칙에 공통) |
+| `resource_rules.sample_interval_ms` | 정수 | agent 의 수집 간격 — 창의 기대 표본 수와 "창을 덮었는가"의 기준(공통) |
+| `resource_rules.rules[]` | 배열 | 규칙 여섯, 이 차례로: `disk_warning` · `disk_critical` · `memory` · `cpu` · `restarts` · `silent`. 칸은 규칙마다 다르다(아래) — 모든 줄에 `rule`(규칙 글자 = `firing[].rule`) · `scope` |
+| `rules[].scope` | 글자 | `server`(서버 하나에 하나 — 디스크 · 메모리 · CPU · 끊김) · `container`(컨테이너 ID 마다 — 재시작) |
+| `disk_warning` · `disk_critical` 의 `threshold_pct` | 수 | 넘음 기준(%) — 루트 디스크 사용률이 최근 `consecutive` 회 모두 이 값 이상 |
+| 〃 `resolve_margin_pct` | 수 | 해소의 되돌림 폭(%p) — 기준 − 이 값 아래로 `consecutive` 회 모두 내려가면 해소(두 줄에 같은 값) |
+| 〃 `consecutive` | 정수 | 연속 횟수(두 줄에 같은 값) |
+| 〃 `recent_ms` | 정수 | 그 횟수를 찾는 최근 구간(두 줄에 같은 값) |
+| `memory` · `cpu` 의 `threshold_pct` · `for_ms` | 수 · 정수 | 이 구간 동안 모두 이 값(%) 이상이면 넘음 |
+| 〃 `resolve_pct` · `resolve_for_ms` | 수 · 정수 | 이 구간 동안 모두 이 값(%) 아래면 해소 |
+| `restarts` 의 `increase` · `window_ms` | 정수 · 정수 | 한 컨테이너의 재시작 횟수가 이 창 안에서 이만큼 이상 늘면 넘음 |
+| `silent` 의 `after_ms` | 정수 | 서버의 마지막 지표 수신이 이보다 엄격히 오래되면(한 번도 없어도) 넘음 |
+| `log_silent` | 객체 | 로그 무수신 감시(위 "로그 무수신 알림") |
+| `log_silent.judging` | 참거짓 | 지금 판정의 문이 열려 있는가(헬스 `log_alerts.judging` 과 같은 값). false = 보류 중 — 아래 `firing` · `since` 는 마지막 판정의 값이다. 감시가 꺼져 있으면 false(판정이 돌지 않는다) |
+| `log_silent.last_judged_at` | ISO 시각 또는 null | 이 자리가 문이 열린 채로 마지막으로 판정한 시각(보류 중에 앞 상태를 다시 쓴 바퀴는 세지 않는다 — 그것도 세는 헬스의 `log_alerts.last_judged_at` 과 다르다). null = 이 프로세스가 뜬 뒤 아직 판정하지 않았다(상태 줄이 있으면 그것은 이전 프로세스나 다른 자리의 판정이다) · 감시가 꺼져 있다. 두 자리가 떠 있으면 판정 잠금을 얻은 자리만 판정하므로 다른 자리의 값은 오래될 수 있다 |
+| `log_silent.services[]` | 배열 | 감시하는 서비스, 설정(`LOG_ALERT_SERVICES`)의 차례. 감시하지 않으면 빈 배열 |
+| `services[].service` · `server` | 글자 · 글자 | 서비스 이름 · 사는 서버(설정 그대로) |
+| `services[].threshold_ms` | 정수 | 기준 — 마지막 로그가 이보다 엄격히 오래되면 넘음 |
+| `services[].firing` | 참거짓 또는 null | 커밋된 판정 상태의 넘음 여부 — `judging` 이 true 면 지금 넘어 있는가, false 면 마지막 판정의 값(지금의 사실이 아니다). **null = 상태 줄이 아직 없다**(한 번도 판정한 적이 없다) — 모른다는 뜻이지 정상이 아니다. 보류 중인가는 null 이 아니라 `judging` 으로 안다(보류 중에도 앞 판정의 줄이 있으면 그 값이 나온다). 넘어 있어도 사는 서버가 끊겨 아직 알리지 않았을 수 있다 |
+| `services[].since` | ISO 시각 또는 null | 넘음으로 바뀐 판정 시각. `firing` 이 true 가 아니면 null |
+| `services[].last_received_at` | ISO 시각 또는 null | 그 서비스의 마지막 로그(Redis 가 받은 시각) — 이 요청 때 로그 표에서. null = 보관 중인 로그(30일)에 그 서비스의 줄이 없다 |
+| `log_silent.all` | 객체 또는 null | 전체 스트림 한 줄(`LOG_ALERT_ALL_THRESHOLD_MINUTES`). null = 감시하지 않는다 |
+| `all.threshold_ms` · `firing` · `since` · `last_received_at` | | `services[]` 의 같은 이름 칸과 같은 뜻(마지막 로그는 어느 서비스든) |
+| `log_patterns[]` | 배열 | 쓰는 글자 규칙(`LOG_ALERT_PATTERNS` 가운데 받아들인 것), 설정의 차례. 없으면 빈 배열 |
+| `log_patterns[].name` · `service` · `severity` | 글자 | 규칙 이름 · 서비스 · 세기(`info` · `warning` · `critical`). 찾는 글자는 없다 |
+
+예(설정이 있을 때 — `METRICS_ALERT_MEMORY_PCT=80` · `METRICS_ALERT_MEMORY_RESOLVE_PCT=75` · `METRICS_ALERT_CPU_FOR=7m` · `METRICS_ALERT_RESTART_INCREASE=5` · `LOG_ALERT_SERVICES=backend@ci-agent-158=30,ghost@ci-agent-9=5` · `LOG_ALERT_ALL_THRESHOLD_MINUTES=10` · 글자 규칙 둘, 나머지는 기본값. `ghost` 는 로그를 한 번도 보내지 않아 넘어 있다):
+
+```json
+{"success":true,"data":{
+  "resource_rules":{"remind_every_ms":3600000,"sample_interval_ms":30000,"rules":[
+    {"rule":"disk_warning","scope":"server","threshold_pct":85.0,"resolve_margin_pct":3.0,"consecutive":2,"recent_ms":120000},
+    {"rule":"disk_critical","scope":"server","threshold_pct":95.0,"resolve_margin_pct":3.0,"consecutive":2,"recent_ms":120000},
+    {"rule":"memory","scope":"server","threshold_pct":80.0,"for_ms":300000,"resolve_pct":75.0,"resolve_for_ms":300000},
+    {"rule":"cpu","scope":"server","threshold_pct":90.0,"for_ms":420000,"resolve_pct":80.0,"resolve_for_ms":300000},
+    {"rule":"restarts","scope":"container","increase":5,"window_ms":600000},
+    {"rule":"silent","scope":"server","after_ms":180000}]},
+  "log_silent":{
+    "judging":true,"last_judged_at":"2026-12-14T15:22:56.210Z",
+    "services":[
+      {"service":"backend","server":"ci-agent-158","threshold_ms":1800000,"firing":false,"since":null,"last_received_at":"2026-12-14T15:22:25.879Z"},
+      {"service":"ghost","server":"ci-agent-9","threshold_ms":300000,"firing":true,"since":"2026-12-14T15:22:26.206Z","last_received_at":null}],
+    "all":{"threshold_ms":600000,"firing":false,"since":null,"last_received_at":"2026-12-14T15:22:25.879Z"}},
+  "log_patterns":[{"name":"claude_limit","service":"backend","severity":"warning"},{"name":"claude_escalated","service":"backend","severity":"info"}]}}
+```
+
+감시하지 않을 때: `"log_silent":{"judging":false,"last_judged_at":null,"services":[],"all":null}` · `"log_patterns":[]`.
 
 ## 무중단 배포와 두 자리
 
