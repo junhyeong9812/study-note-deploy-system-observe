@@ -134,6 +134,16 @@ class LogStreamAppenderTest {
     }
 
     @Test
+    fun `오류 응답은 실패로 세어 쉬는 동안 다시 연결하지 않는다`() {
+        val redis = server(Behavior.ERROR_REPLY)
+        val sender = appender(redis.url)   // 쉼 30초 — 이 테스트 동안 끝나지 않는다
+        sender.doAppend(event(Level.ERROR, "rejected"))
+        assertTrue(waitUntil(2_000) { redis.commands.size == 1 })
+        returnsWithin(TIMEOUT * 5L) { repeat(20) { sender.doAppend(event(Level.ERROR, "again-$it")) } }
+        assertEquals(1, redis.connections, "오류 응답(-ERR) 뒤에 쉬지 않고 줄마다 다시 연결했다")
+    }
+
+    @Test
     fun `주소가 비거나 읽을 수 없으면 보낼 곳이 없고 호출이 곧 돌아온다`() {
         for (url in listOf("", "   ", "not a url", "redis://", "cache.internal:6379")) {   // 마지막은 scheme 을 빠뜨린 흔한 잘못
             assertNull(LogStreamAppender.redisAddress(url), "'$url' 에서 보낼 곳이 생겼다")

@@ -6,13 +6,16 @@ import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * 출력에 남는 로그 줄을 Redis Stream 에도 넣는다 — 다른 앱들과 같은 규약
  * `XADD <stream> MAXLEN ~ 10000 * level <수준> line <requestId:server-name:message>`.
  * 외부 클라이언트 없이 RESP 를 직접 쓴다(Lettuce 를 쓰면 그 클라이언트가 남기는 로그가 이 appender 로 되돌아온다).
  *
- * 실패는 무해: 연결 · 쓰기 · 응답 읽기에 [timeoutMillis] · 실패하면 [pauseMillis] 동안 보내지 않는다 · 예외는 모두 삼킨다 ·
+ * 실패는 무해: 연결에 [timeoutMillis], 쓰기와 응답 읽기를 합쳐 [timeoutMillis](소켓 쓰기에는 시간 제한이 없어 기한이 지나면 소켓을 닫아 푼다) ·
+ * 닿지 못함 · 기한 초과 · 오류 응답(`-`) · 끊김이면 [pauseMillis] 동안 보내지 않는다 · 예외는 모두 삼킨다 ·
  * 이 appender 는 로그를 남기지 않는다(되먹임 방지). 앱의 스레드를 붙잡지 않게 logback-spring.xml 이 AsyncAppender(neverBlock) 뒤에 둔다 —
  * 보내기는 AsyncAppender 의 일꾼 스레드 하나에서만 돈다.
  *
@@ -25,27 +28,44 @@ class LogStreamAppender : AppenderBase<ILoggingEvent>() {
     var timeoutMillis: Int = 300
     var pauseMillis: Long = 30_000
     private var pausedUntil: Long = 0
+    /** 쓰기 · 응답 읽기의 기한이 지나면 소켓을 닫는 스레드 하나(daemon) */
+    private var deadlines: ScheduledThreadPoolExecutor? = null
 
     override fun start() {
         // 환경변수가 빈 글자로 있으면 logback 의 기본값(:-)이 걸리지 않는다 — 규약의 기본 이름으로
         if (serverName.isBlank()) serverName = "observe"
         if (stream.isBlank()) stream = "logs"
+        deadlines = ScheduledThreadPoolExecutor(1) { task -> Thread(task, "log-stream-deadline").apply { isDaemon = true } }
+            .apply { removeOnCancelPolicy = true }
         super.start()
+    }
+
+    override fun stop() {
+        super.stop()
+        deadlines?.shutdownNow()
+        deadlines = null
     }
 
     override fun append(event: ILoggingEvent) {
         if (redisUrl.isBlank() || System.currentTimeMillis() < pausedUntil) return
         val address = redisAddress(redisUrl) ?: return
-        try {
+        val sent = try {
             Socket().use { socket ->
                 socket.connect(address, timeoutMillis)
                 socket.soTimeout = timeoutMillis
-                socket.getOutputStream().write(command(streamLevel(event.level.toString()), line(event.loggerName, event.formattedMessage ?: "")))
-                socket.getInputStream().read()    // 응답의 첫 바이트만 기다린다 — 오류 응답이어도 무해(확인만)
+                val closer = deadlines?.schedule({ runCatching { socket.close() } }, timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+                try {
+                    socket.getOutputStream().write(command(streamLevel(event.level.toString()), line(event.loggerName, event.formattedMessage ?: "")))
+                    val first = socket.getInputStream().read()
+                    first != -1 && first != '-'.code    // 응답의 첫 바이트만 본다 — `-` 는 오류 응답(NOAUTH 등), -1 은 끊김
+                } finally {
+                    closer?.cancel(false)
+                }
             }
         } catch (_: Exception) {
-            pausedUntil = System.currentTimeMillis() + pauseMillis   // 로그 보내기가 앱의 일을 인질로 잡지 않는다
+            false
         }
+        if (!sent) pausedUntil = System.currentTimeMillis() + pauseMillis   // 로그 보내기가 앱의 일을 인질로 잡지 않는다
     }
 
     /**
