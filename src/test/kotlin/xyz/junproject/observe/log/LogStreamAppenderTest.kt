@@ -144,6 +144,79 @@ class LogStreamAppenderTest {
     }
 
     @Test
+    fun `Redis 가 아닌 상대의 답은 실패로 세어 쉬는 동안 다시 연결하지 않는다`() {
+        val redis = server(Behavior.HTTP_REPLY)
+        val sender = appender(redis.url)   // 쉼 30초 — 이 테스트 동안 끝나지 않는다
+        sender.doAppend(event(Level.ERROR, "to http"))
+        assertTrue(waitUntil(2_000) { redis.commands.size == 1 })
+        returnsWithin(TIMEOUT * 5L) { repeat(20) { sender.doAppend(event(Level.ERROR, "again-$it")) } }
+        assertEquals(1, redis.connections, "HTTP 응답을 성공으로 세어 줄마다 다시 연결했다")
+    }
+
+    @Test
+    fun `줄바꿈과 긴 글이 든 줄도 원문 그대로 보내고 관측 서버의 파서가 내용을 그대로 준다`() {
+        val redis = server()
+        val sender = appender(redis.url)
+        val multiline = "첫 줄\n둘째 줄\r\n셋째"
+        val long = "긴 글 — " + "가나다abc:".repeat(6_000)   // 약 60KB
+        sender.doAppend(event(Level.ERROR, multiline))
+        sender.doAppend(event(Level.WARN, long))
+        assertTrue(waitUntil(5_000) { redis.commands.size == 2 }, "두 줄을 모두 받지 못했다: ${redis.commands.size}")
+        assertTrue(long.toByteArray(Charsets.UTF_8).size > 50_000, "준비: 긴 글이 수십 KB 가 아니다")
+        for ((index, original) in listOf(multiline, long).withIndex()) {
+            val received = redis.commands[index].parts[9]
+            assertEquals("-:front:$original", received, "받은 line 칸이 원문과 다르다")
+            val parsed = LogLineParser.parse(StreamId(1, index), redis.commands[index].parts[7], received)
+            assertEquals(Triple("-", "front", original), Triple(parsed.requestId, parsed.service, parsed.message), "파서가 내용을 원문 그대로 주지 않았다")
+        }
+    }
+
+    /** [block] 동안 표준 오류에 나간 글 */
+    private fun standardErrorOf(block: () -> Unit): String {
+        val original = System.err
+        val captured = java.io.ByteArrayOutputStream()
+        System.setErr(java.io.PrintStream(captured, true, Charsets.UTF_8))
+        try { block() } finally { System.setErr(original) }
+        return captured.toString(Charsets.UTF_8)
+    }
+
+    @Test
+    fun `쓸 수 없는 꼴의 주소면 보내지 않고 뜰 때 주소를 싣지 않은 경고를 한 줄 남긴다`() {
+        val redis = server()
+        val secret = "pw-SECRET-marker"
+        val unusable = mapOf(
+            "scheme missing" to "127.0.0.1:${redis.port}",
+            "credentials" to "redis://:$secret@127.0.0.1:${redis.port}",
+            "user and password" to "redis://user-$secret:$secret@127.0.0.1:${redis.port}",
+            "tls" to "rediss://127.0.0.1:${redis.port}",
+            "database number" to "redis://127.0.0.1:${redis.port}/2",
+        )
+        for ((kind, url) in unusable) {
+            var sender: LogStreamAppender? = null
+            val warning = standardErrorOf { sender = appender(url) }
+            val lines = warning.lines().filter { it.isNotBlank() }
+            assertEquals(1, lines.size, "$kind: 뜰 때의 경고가 한 줄이 아니다: $lines")
+            assertTrue(lines.single().contains("LOG_REDIS_URL"), "$kind: 경고가 무엇의 문제인지 말하지 않는다: ${lines.single()}")
+            assertFalse(lines.single().contains(secret) || lines.single().contains("127.0.0.1") || lines.single().contains("${redis.port}"),
+                "$kind: 경고에 주소의 글자가 실렸다: ${lines.single()}")
+            assertNull(LogStreamAppender.redisAddress(url), "$kind: 보낼 곳이 생겼다")
+            val quiet = standardErrorOf { sender!!.doAppend(event(Level.ERROR, "not sent")) }
+            assertEquals("", quiet, "$kind: 보낼 때마다 경고를 남겼다")
+        }
+        assertEquals(0, redis.connections, "쓸 수 없는 꼴의 주소로 연결했다")
+
+        // 쓸 수 있는 꼴 — 경고 없이 보낸다
+        val usable = standardErrorOf { appender(redis.url).doAppend(event(Level.ERROR, "sent")) }
+        assertEquals("", usable)
+        assertTrue(waitUntil(2_000) { redis.commands.size == 1 }, "쓸 수 있는 꼴의 주소로 보내지 않았다")
+        // 포트가 없으면 6379 · 경고 없음
+        assertEquals("", standardErrorOf { appender("redis://cache.internal") })
+        assertEquals(6379, LogStreamAppender.redisAddress("redis://cache.internal")!!.port)
+        // 비었으면 아무 줄도 남기지 않는다
+        assertEquals("", standardErrorOf { appender("").doAppend(event(Level.ERROR, "empty")) })
+    }
+
+    @Test
     fun `주소가 비거나 읽을 수 없으면 보낼 곳이 없고 호출이 곧 돌아온다`() {
         for (url in listOf("", "   ", "not a url", "redis://", "cache.internal:6379")) {   // 마지막은 scheme 을 빠뜨린 흔한 잘못
             assertNull(LogStreamAppender.redisAddress(url), "'$url' 에서 보낼 곳이 생겼다")

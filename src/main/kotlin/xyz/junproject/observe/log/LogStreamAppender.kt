@@ -35,6 +35,12 @@ class LogStreamAppender : AppenderBase<ILoggingEvent>() {
         // 환경변수가 빈 글자로 있으면 logback 의 기본값(:-)이 걸리지 않는다 — 규약의 기본 이름으로
         if (serverName.isBlank()) serverName = "observe"
         if (stream.isBlank()) stream = "logs"
+        val unsupported = unsupportedReason(redisUrl)
+        if (unsupported != null) {
+            // 로거가 아니라 표준 오류로 바로 쓴다 — 로거를 타면 스트림 보내기의 길로 되돌아가고, logback 의 상태(addWarn)는 설정에 따라 출력에 나오지 않는다.
+            // 주소의 값은 싣지 않는다(비밀번호가 들어 있을 수 있다) — 지원하지 않는 종류만
+            System.err.println("observe:observe:log stream disabled — LOG_REDIS_URL is not usable ($unsupported); expected redis://host or redis://host:port")
+        }
         deadlines = ScheduledThreadPoolExecutor(1) { task -> Thread(task, "log-stream-deadline").apply { isDaemon = true } }
             .apply { removeOnCancelPolicy = true }
         super.start()
@@ -48,7 +54,7 @@ class LogStreamAppender : AppenderBase<ILoggingEvent>() {
 
     override fun append(event: ILoggingEvent) {
         if (redisUrl.isBlank() || System.currentTimeMillis() < pausedUntil) return
-        val address = redisAddress(redisUrl) ?: return
+        val address = redisAddress(redisUrl) ?: return   // 쓸 수 없는 꼴이면 보내지 않는다(뜰 때 한 줄을 남겼다)
         val sent = try {
             Socket().use { socket ->
                 socket.connect(address, timeoutMillis)
@@ -57,7 +63,7 @@ class LogStreamAppender : AppenderBase<ILoggingEvent>() {
                 try {
                     socket.getOutputStream().write(command(streamLevel(event.level.toString()), line(event.loggerName, event.formattedMessage ?: "")))
                     val first = socket.getInputStream().read()
-                    first != -1 && first != '-'.code    // 응답의 첫 바이트만 본다 — `-` 는 오류 응답(NOAUTH 등), -1 은 끊김
+                    first == '$'.code    // XADD 의 정상 응답(bulk string)만 성공 — `-` 오류 응답(NOAUTH 등) · 끊김 · Redis 가 아닌 상대의 답은 실패
                 } finally {
                     closer?.cancel(false)
                 }
@@ -90,15 +96,33 @@ class LogStreamAppender : AppenderBase<ILoggingEvent>() {
             else -> "info"
         }
 
-        /** `redis://host:port` → 주소(보낼 때마다 이름을 푼다 — 풀지 못하면 연결이 실패해 쉰다). 비었거나 읽을 수 없으면 null(보내지 않는다) */
+        /**
+         * `redis://host` · `redis://host:port`(포트가 없으면 6379) → 주소(보낼 때마다 이름을 푼다 — 풀지 못하면 연결이 실패해 쉰다).
+         * 비었거나 이 구현이 쓸 수 없는 꼴([unsupportedReason])이면 null(보내지 않는다)
+         */
         fun redisAddress(url: String): InetSocketAddress? {
+            if (url.isBlank() || unsupportedReason(url) != null) return null
+            val uri = URI(url.trim())
+            return InetSocketAddress(uri.host, if (uri.port == -1) 6379 else uri.port)
+        }
+
+        /**
+         * 비어 있지 않은 주소가 이 구현이 쓸 수 없는 꼴이면 그 종류(주소의 글자는 담지 않는다), 쓸 수 있거나 비었으면 null.
+         * 인증 · TLS · DB 번호는 보내지 못하거나 다른 곳에 넣으므로 말없이 버리지 않고 쓸 수 없는 꼴로 본다.
+         */
+        fun unsupportedReason(url: String): String? {
             if (url.isBlank()) return null
-            return try {
-                val uri = URI(url.trim())
-                val host = uri.host ?: return null
-                InetSocketAddress(host, if (uri.port == -1) 6379 else uri.port)
-            } catch (_: Exception) {
-                null
+            if (!url.contains("://")) return "missing redis:// scheme"
+            val uri = try { URI(url.trim()) } catch (_: Exception) { return "unparseable" }
+            return when {
+                uri.scheme.equals("rediss", ignoreCase = true) -> "TLS rediss:// is not supported"
+                !uri.scheme.equals("redis", ignoreCase = true) -> "missing redis:// scheme"
+                uri.rawUserInfo != null -> "credentials are not supported"
+                uri.host == null -> "no readable host"
+                uri.port > 65535 -> "port out of range"
+                !(uri.rawPath.isNullOrEmpty() || uri.rawPath == "/") -> "database number or path is not supported"
+                uri.rawQuery != null || uri.rawFragment != null -> "query is not supported"
+                else -> null
             }
         }
 

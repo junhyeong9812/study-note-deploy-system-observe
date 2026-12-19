@@ -24,6 +24,8 @@ class FakeRedisServer(@Volatile var behavior: Behavior = Behavior.REPLY_OK, rece
         NO_READ,
         /** 명령을 읽고 오류 응답 `-ERR` 로 답한다 */
         ERROR_REPLY,
+        /** 명령을 읽고 Redis 가 아닌 서비스처럼 HTTP 응답으로 답한다 */
+        HTTP_REPLY,
     }
 
     /** 받은 명령 하나 — [raw] 는 받은 바이트 그대로, [parts] 는 UTF-8 로 읽은 칸들 */
@@ -60,6 +62,7 @@ class FakeRedisServer(@Volatile var behavior: Behavior = Behavior.REPLY_OK, rece
                 when (mode) {
                     Behavior.REPLY_OK -> socket.getOutputStream().apply { write("$15\r\n1766000000000-0\r\n".toByteArray()); flush() }
                     Behavior.ERROR_REPLY -> socket.getOutputStream().apply { write("-ERR WRONGTYPE Operation against a key holding the wrong kind of value\r\n".toByteArray()); flush() }
+                    Behavior.HTTP_REPLY -> socket.getOutputStream().apply { write("HTTP/1.1 400 Bad Request\r\n\r\n".toByteArray()); flush() }
                     else -> {}
                 }
             }
