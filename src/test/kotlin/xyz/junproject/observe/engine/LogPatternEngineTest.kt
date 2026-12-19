@@ -10,12 +10,15 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import org.springframework.jdbc.core.JdbcTemplate
 import xyz.junproject.observe.log.LogEntry
+import xyz.junproject.observe.log.LogLineParser
 import xyz.junproject.observe.log.StreamId
 import xyz.junproject.observe.logalert.LogAlertStore
 import xyz.junproject.observe.logalert.LogPattern
 import xyz.junproject.observe.logalert.LogPatternJudge
 import xyz.junproject.observe.logalert.LogPatternRound
 import xyz.junproject.observe.logalert.LogPatternSettings
+import xyz.junproject.observe.logalert.RedisAofRewritePatternSettingsTest
+import xyz.junproject.observe.logalert.SettingsProblem
 import xyz.junproject.observe.threshold.AlertDispatcher
 import xyz.junproject.observe.threshold.AlertSender
 import xyz.junproject.observe.threshold.AlertSeverity
@@ -155,6 +158,30 @@ class LogPatternEngineTest {
         round().judgeOnce(now)
         round(store = LogAlertStore(JdbcTemplate(otherPlace))).judgeOnce(now.plusSeconds(1))
         assertEquals(1, outboxRows().size)
+    }
+
+    @Test
+    fun `redis-aof-rewrite 의 규칙은 그 서비스의 FAILED 줄과 BAD-INTERVAL 줄에만 걸려 규칙마다 사건 한 건이 된다`() {
+        val settings = LogPatternSettings.parse(RedisAofRewritePatternSettingsTest.RULES)
+        assertEquals(emptyList<SettingsProblem>(), settings.problems)
+        fun stream(at: Instant, level: String, raw: String) =
+            logStore.insertAll(listOf(LogLineParser.parse(StreamId(at.toEpochMilli(), ++sequence), level, raw)))
+        val first = now.minusSeconds(60)
+        RedisAofRewritePatternSettingsTest.FAILED_LINES.forEachIndexed { index, raw -> stream(first.plusSeconds(index.toLong()), "error", raw) }
+        stream(now.minusSeconds(50), "error", RedisAofRewritePatternSettingsTest.BAD_INTERVAL_LINE)
+        // 걸리지 않을 줄 — 다른 서비스의 같은 글 · 그 서비스의 성공한 차례 · 대소문자만 다른 글
+        stream(now.minusSeconds(45), "error", "-:backend:redis-aof-rewrite: FAILED rewrite-timeout — 다시 쓰기가 1800초 안에 끝나지 않았다")
+        stream(now.minusSeconds(44), "error", "-:backend:redis-aof-rewrite: BAD-INTERVAL REDIS_AOF_REWRITE_INTERVAL_SECONDS='abc'")
+        stream(now.minusSeconds(43), "info", "-:redis-aof-rewrite:redis-aof-rewrite: OK rewrite took 12s aof_last_bgrewrite_status=ok")
+        stream(now.minusSeconds(42), "error", "-:redis-aof-rewrite:redis-aof-rewrite: failed rewrite-timeout")
+        assertEquals(2, round(settings).judgeOnce(now))
+        val rows = outboxRows().map { listOf(it["alert_key"], it["severity"], it["title"], it["detail"]) }
+        assertEquals(listOf(
+            listOf("log_pattern:aof_rewrite_failed", "critical", "로그 글자 규칙 aof_rewrite_failed — redis-aof-rewrite",
+                "4줄 맞음 · 첫 줄 요청 ID - · 시각 $first"),
+            listOf("log_pattern:aof_rewrite_bad_interval", "warning", "로그 글자 규칙 aof_rewrite_bad_interval — redis-aof-rewrite",
+                "1줄 맞음 · 첫 줄 요청 ID - · 시각 ${now.minusSeconds(50)}"),
+        ), rows)
     }
 
     private class RecordingSender(var outcome: SendOutcome = SendOutcome.Delivered) : AlertSender {
