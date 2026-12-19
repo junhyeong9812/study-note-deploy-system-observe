@@ -6,6 +6,10 @@ x-observe-environment: &observe-environment
   OBSERVE_DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:?set-in-env}
   OBSERVE_DB_USER: ${POSTGRES_USER:?set-in-env}
   OBSERVE_DB_PASSWORD: ${POSTGRES_PASSWORD:?set-in-env}
+  # 이 서버의 경고 이상의 로그를 로그 스트림에도(다른 앱들과 같은 규약) — 비면 출력에만 남는다
+  LOG_REDIS_URL: ${LOG_REDIS_URL:-}
+  LOG_STREAM: ${LOG_STREAM:-logs}
+  SERVER_NAME: observe
 
 x-observe: &observe
   build: .

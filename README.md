@@ -22,6 +22,14 @@ front · backend · llm · 배포 시스템 ── XADD logs ──▶ Redis(bac
 - 발신 쪽(네 서비스의 로거·형식·스트림 상한)과 Redis 설정은 바꾸지 않는다. 관측 서버가 죽어도 네 서비스의 요청 처리와 로그 발신은 영향이 없다.
 - 수집·조회·헬스는 DB 연결을 나눠 쓴다 — 조회가 무겁거나 헬스 요청이 몰려도 수집이 밀리지 않는다.
 
+### 이 서버의 로그도 스트림으로
+
+- 관측 서버 자신의 **경고 이상(WARN · ERROR)** 의 줄을 다른 앱들과 같은 규약으로 `logs` 스트림에도 넣는다(`XADD <LOG_STREAM> MAXLEN ~ 10000 * level <warning|error> line <requestId>:<SERVER_NAME>:<내용>`). INFO 이하는 출력에만 남는다. 이 저장소의 줄은 requestId `observe`(출력의 `observe:observe:…` 그대로), 라이브러리의 줄은 `-`.
+- 설정: `LOG_REDIS_URL`(`redis://host:port` — **비면 보내지 않고** 출력에만 남는다) · `SERVER_NAME`(compose 가 `observe`) · `LOG_STREAM`(기본 `logs`). 받는 쪽 `REDIS_URL` 과 따로 받는다(운영에서는 같은 Redis).
+- 실패는 무해: logback 의 `AsyncAppender`(대기열이 차면 버림) 뒤에서 일꾼 스레드 하나가 보낸다 — 로그를 남기는 스레드(수집 · 판정 · 요청)는 기다리지 않는다. 연결 · 응답 300ms 제한, 실패하면 30초 동안 보내지 않는다. 보내는 쪽은 자기 로그를 남기지 않고 수집용 Redis 연결과 다른 소켓을 쓴다. 예외의 문구 · 스택은 싣지 않는다(내용 줄만).
+- 되먹임: 수집 · 저장의 정상 경로는 INFO 만 남겨 스트림에 더하는 줄이 0 이다. 수집 실패의 오류는 같은 실패가 이어지는 동안 한 번만 남는다(`collect failed — will retry`) — 그 줄을 다시 읽다 실패해도 같은 실패라 또 남지 않는다.
+- 설정과 구현: `src/main/resources/logback-spring.xml` · `log/LogStreamAppender.kt`.
+
 ## API
 
 | 경로 | 인증 | 설명 |
