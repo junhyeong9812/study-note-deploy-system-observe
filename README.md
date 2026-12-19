@@ -314,6 +314,7 @@ ci-cd agent(서버마다, 30초) ── XADD metrics ──▶ Redis ──▶ �
 
 - **설정**: `LOG_ALERT_PATTERNS=<이름>|<서비스>|<세기>|<글자>;…` — 규칙은 `;` 로(앞뒤 빈칸 · 빈 규칙은 무시), 글자는 셋째 `|` 뒤의 전부(`|` · `=` · `,` · 안의 빈칸을 품는다 — 조각마다 앞뒤 빈칸만 깎는다). 이름 `[a-z0-9_]{1,40}` · 서비스는 수집이 받는 꼴(`[a-z0-9-]{1,40}`) · 세기 `info` · `warning` · `critical`(대소문자 구분) · 글자 1~120자 · 규칙 20개까지. 틀린 규칙은 그 규칙만 버리고 기동 로그에 다듬은 글자와 까닭을 한 줄 남긴다(쓰는 규칙의 줄에는 글자를 싣지 않는다). 비면 꺼짐(`log pattern alerts disabled — no patterns`). 예(이 저장소의 쓰임 — `.env.example` 에 그대로):
   `claude_escalated|backend|info|claude run: result=answered auto=true;claude_limit|backend|warning|claude run: result=limit_reached;claude_unavailable|backend|warning|claude run: result=unavailable;claude_timeout|backend|warning|claude run: result=timeout`
+  backend 의 곁 컨테이너 `redis-aof-rewrite` 가 실패할 때만 보내는 줄(`-:redis-aof-rewrite:redis-aof-rewrite: FAILED rewrite-timeout — …` · 간격 설정이 틀리면 `… BAD-INTERVAL …`)을 알리려면 `aof_rewrite_failed|redis-aof-rewrite|critical|redis-aof-rewrite: FAILED;aof_rewrite_bad_interval|redis-aof-rewrite|warning|redis-aof-rewrite: BAD-INTERVAL` 를 `;` 로 이어 붙인다(서비스 칸이 `redis-aof-rewrite` 라 backend 의 같은 글에는 걸리지 않는다).
 
 | 까닭 | 뜻 |
 |---|---|
