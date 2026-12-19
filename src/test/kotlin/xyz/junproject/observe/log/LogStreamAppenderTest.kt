@@ -190,6 +190,8 @@ class LogStreamAppenderTest {
             "user and password" to "redis://user-$secret:$secret@127.0.0.1:${redis.port}",
             "tls" to "rediss://127.0.0.1:${redis.port}",
             "database number" to "redis://127.0.0.1:${redis.port}/2",
+            "port zero" to "redis://127.0.0.1:0",
+            "port over range" to "redis://127.0.0.1:65536",
         )
         for ((kind, url) in unusable) {
             var sender: LogStreamAppender? = null

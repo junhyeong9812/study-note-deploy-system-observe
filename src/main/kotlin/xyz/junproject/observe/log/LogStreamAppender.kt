@@ -119,7 +119,7 @@ class LogStreamAppender : AppenderBase<ILoggingEvent>() {
                 !uri.scheme.equals("redis", ignoreCase = true) -> "missing redis:// scheme"
                 uri.rawUserInfo != null -> "credentials are not supported"
                 uri.host == null -> "no readable host"
-                uri.port > 65535 -> "port out of range"
+                uri.port == 0 || uri.port > 65535 -> "port out of range"   // URI 는 포트가 없으면 -1(→ 6379), 있으면 그 수
                 !(uri.rawPath.isNullOrEmpty() || uri.rawPath == "/") -> "database number or path is not supported"
                 uri.rawQuery != null || uri.rawFragment != null -> "query is not supported"
                 else -> null
