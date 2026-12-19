@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  출력은 Spring Boot 의 기본과 같다(defaults.xml + console-appender.xml — Boot 가 설정 파일 없이 하던 것과 같은 것).
+  더한 것: 경고 이상(WARN · ERROR)의 줄을 Redis Stream 에도 — LogStreamAppender. LOG_REDIS_URL 이 비면 보내지 않는다.
+  AsyncAppender(neverBlock) 뒤에 두어 로그를 남기는 스레드(수집 · 판정 · 요청)가 보내기를 기다리지 않는다 — 줄은 대기열에 넣기만 하고,
+  대기열이 차면 버린다(출력에는 그대로 남는다).
+-->
+<configuration>
+	<include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+	<include resource="org/springframework/boot/logging/logback/console-appender.xml"/>
+
+	<appender name="LOG_STREAM_SENDER" class="xyz.junproject.observe.log.LogStreamAppender">
+		<redisUrl>${LOG_REDIS_URL:-}</redisUrl>
+		<serverName>${SERVER_NAME:-observe}</serverName>
+		<stream>${LOG_STREAM:-logs}</stream>
+	</appender>
+
+	<appender name="LOG_STREAM" class="ch.qos.logback.classic.AsyncAppender">
+		<filter class="ch.qos.logback.classic.filter.ThresholdFilter">
+			<level>WARN</level>
+		</filter>
+		<neverBlock>true</neverBlock>
+		<appender-ref ref="LOG_STREAM_SENDER"/>
+	</appender>
+
+	<root level="INFO">
+		<appender-ref ref="CONSOLE"/>
+		<appender-ref ref="LOG_STREAM"/>
+	</root>
+</configuration>
